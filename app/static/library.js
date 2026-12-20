@@ -1,5 +1,4 @@
 const icons = {
-    layers: 'M2 7l10-5 10 5-10 5z M2 12l10 5 10-5 M2 17l10 5 10-5',
     database: 'M4 6a8 3.5 0 1 0 16 0 8 3.5 0 1 0 -16 0 M4 6v12a8 3.5 0 0 0 16 0V6 M4 12a8 3.5 0 0 0 16 0',
     cpu: 'M5 5h14v14H5z M9 9h6v6H9z M9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3',
     scan: 'M3 9V4h5m8 0h5v5M3 15v5h5m8 0h5v-5M2 12h20M9 8h6m-6 8h6',

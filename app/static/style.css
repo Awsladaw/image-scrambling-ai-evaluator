@@ -16,10 +16,7 @@ h3 { font-size:15px; overflow-wrap:anywhere }
 svg { display:block; flex-shrink:0 }
 .app-shell { display:grid; grid-template-columns:218px minmax(0,1fr) }
 .sidebar { position:sticky; top:0; height:100vh; background:white; border-right:1px solid var(--line); padding:0 16px 22px; display:flex; flex-direction:column }
-.brand,.module-nav a,.machine,.topbar,.toolbar,.actions,.filters,.btn,.list-header,.search,.dataset-name,.split-heading,.dialog-title,.runtime-panel,.task-panel,.inference-actions,.row,.result-downloads { display:flex; align-items:center; gap:10px }
-.brand { height:84px; font-size:18px; font-weight:700; padding-left:10px }
-.logo { display:grid; place-items:center; background:var(--blue); color:white; width:34px; height:34px; border-radius:10px }
-.logo svg { width:23px; height:23px }
+.module-nav a,.machine,.topbar,.toolbar,.actions,.filters,.btn,.list-header,.search,.dataset-name,.split-heading,.dialog-title,.runtime-panel,.task-panel,.inference-actions,.row,.result-downloads { display:flex; align-items:center; gap:10px }
 .module-nav { margin-top:18px; display:grid; gap:6px }
 .module-nav a { padding:12px 16px; border-radius:8px; color:#526078; gap:14px; font-weight:500 }
 .module-nav a:hover,.list-row:hover,.close:hover { background:#f6f8fd }
@@ -123,13 +120,11 @@ th { background:#f6f8fb; font-weight:500; color:#526078 }
   .sidebar { padding-inline:10px }
   .library { gap:14px; grid-template-columns:minmax(0,1fr) 280px }
   .list-row,.list-header,.detail { padding-inline:14px }
-  .brand { font-size:16px }
 }
 @media(max-width:970px) {
   .app-shell { display:block }
   .sidebar { position:static; height:auto; padding:0 3% 10px; border-bottom:1px solid var(--line) }
-  .brand { height:60px; padding:0 }
-  .module-nav { margin:0; display:flex; overflow:auto }
+  .module-nav { margin:10px 0 0; display:flex; overflow:auto }
   .module-nav a { white-space:nowrap; padding:9px 12px; gap:6px }
   .machine { display:none }
   .topbar { height:65px; background:transparent; border:none }

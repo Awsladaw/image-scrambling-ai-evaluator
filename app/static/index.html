@@ -1,15 +1,14 @@
 <!DOCTYPE html>
-<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>图像置乱实验平台</title><link rel="stylesheet" href="style.css?v=10"></head>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>图像置乱实验平台</title><link rel="stylesheet" href="style.css?v=11"></head>
 <body><div class="app-shell">
 <aside class="sidebar">
-<a class="brand" href="#generation"><span class="logo" data-icon="layers"></span>图像实验室</a>
 <nav class="module-nav" aria-label="功能模块">
 <a href="#generation" data-module="generation"><span data-icon="database"></span>数据集</a>
 <a href="#training" data-module="training"><span data-icon="cpu"></span>模型训练</a>
 <a href="#inference" data-module="inference"><span data-icon="scan"></span>识别与评估</a>
 <a href="#results" data-module="results"><span data-icon="chart"></span>实验结果</a>
 </nav>
-<div class="machine"><span data-icon="monitor"></span><div>本地工作区<small id="hardware">检测设备中</small></div></div>
+<div class="machine"><span data-icon="monitor"></span><div>后端设备<small id="hardware">检测设备中</small></div></div>
 </aside>
 <div class="workspace">
 <header class="topbar">
@@ -120,4 +119,4 @@
 </section>
 <section class="card wide" id="results" hidden><label for="experiment-select">实验记录</label><select id="experiment-select" class="history-select"></select><p id="experiment-info" class="hint"></p>
 <div class="result-downloads"><button id="btn-metrics" class="btn">刷新结果</button><a id="download-evaluation-summary" class="btn" hidden>下载评估 JSON</a><a id="download-evaluation-predictions" class="btn" hidden>下载逐图预测 CSV</a></div><div id="chart" aria-label="分类准确率对比"></div><div class="table-scroll"><table id="metrics-table"><thead><tr><th>测试条件</th><th>准确率</th><th>宏平均精确率</th><th>宏平均召回率</th><th>宏平均 F1</th><th>样本数</th></tr></thead><tbody></tbody></table></div><div id="confusion-matrices" class="confusion-grid"></div></section>
-</main></div></div><script src="navigation.js?v=4"></script><script src="library.js?v=1"></script><script src="app.js?v=25"></script></body></html>
+</main></div></div><script src="navigation.js?v=4"></script><script src="library.js?v=2"></script><script src="app.js?v=25"></script></body></html>
