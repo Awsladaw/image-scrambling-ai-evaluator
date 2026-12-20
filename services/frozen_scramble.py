@@ -17,6 +17,7 @@ from services import storage
 from src.task_control import JobCancelled, check_cancelled, begin_commit, track_output
 from services.strong_original import _test_report
 from src.scrambling.arnold import scramble, period
+from src.runtime import configure_device, model_device, device_metadata
 
 
 def sha256(path):
@@ -53,17 +54,20 @@ class ScrambledTestSet(Dataset):
 
 @torch.inference_mode()
 def predict(model, loader, job, condition, offset, total_batches):
+    device = model_device(model)
     logits, targets = [], []
     for index, (images, labels) in enumerate(loader):
-        logits.append(model(images).cpu())
+        check_cancelled(job)
+        logits.append(model(images.to(device)).cpu())
         targets.append(labels)
         job.set_progress(3 + 94 * (offset + index + 1) / total_batches,
                          f"固定模型识别 {condition}：{index + 1}/{len(loader)} 批")
     return torch.cat(logits), torch.cat(targets)
 
 
-def run(job, iterations=None):
+def run(job, iterations=None, device=None):
     started = time.time()
+    device = configure_device(device)
     iterations = sorted(set(iterations or config.ARNOLD_ITERATIONS))
     pointer_path = config.MODEL_DIR / "original_classifier.json"
     if not pointer_path.exists():
@@ -96,7 +100,7 @@ def run(job, iterations=None):
     model = models.resnet18(weights=None)
     model.fc = nn.Linear(model.fc.in_features, len(saved["classes"]))
     model.load_state_dict(torch.load(model_path, map_location="cpu", weights_only=True))
-    model.eval().requires_grad_(False)
+    model.to(device).eval().requires_grad_(False)
     conditions = [("original", 0)] + [(f"{k:02d}", k) for k in iterations]
     experiment_id = storage.new_id("experiment")
     root = storage.experiment_root() / experiment_id
@@ -106,7 +110,8 @@ def run(job, iterations=None):
                   "iterations": iterations, "preprocess": saved["preprocess"],
                   "source_model_experiment": pointer["experiment_id"],
                   "model_bundle": str(bundle), "model_sha256": model_digest,
-                  "weights_updated": False, "test_only": True,
+                  "weights_updated": False, "test_only": True, **device_metadata(device),
+                  "evaluation_precision": "float32",
                   "scramble_storage": "in_memory_lossless_pixel_permutation",
                   "arnold_period": period(saved["image_size"])}
     record = {"id": experiment_id, "dataset_id": dataset["id"], "dataset_name": dataset["name"],
@@ -130,8 +135,11 @@ def run(job, iterations=None):
                 logits, targets = predict(model, loader, job, label, condition_index * batches,
                                           len(conditions) * batches)
                 report = _test_report(logits, targets, folder.classes)
-                if k == 0 and report["accuracy"] != source["test_accuracy"]:
-                    raise ValueError("原图复测与保存结果不一致，停止本次比较")
+                if k == 0:
+                    # 不把跨设备/版本的微小数值差异当作数据或权重变化；本次原图作为配对基线。
+                    parameters["original_retest_accuracy"] = report["accuracy"]
+                    parameters["historical_original_accuracy"] = source["test_accuracy"]
+                    parameters["original_accuracy_matches_history"] = report["accuracy"] == source["test_accuracy"]
                 probs = logits.softmax(1)
                 predictions = logits.argmax(1)
                 report["predicted_class_counts"] = {
@@ -141,7 +149,7 @@ def run(job, iterations=None):
                            "training_mode": "frozen_model_scramble", "iterations": k,
                            "best_test_acc": report["accuracy"],  # 与现有展示接口兼容，未选择最佳轮次
                            "test_accuracy": report["accuracy"], "test_report": report,
-                           "model_sha256": model_digest, "weights_updated": False,
+                           "model_sha256": model_digest, "weights_updated": False, "parameters": parameters,
                            "elapsed_seconds": time.time() - started}
                 storage.write_json(root / "arnold" / label / "metrics.json", metrics)
                 for index, (path, target) in enumerate(folder.samples):

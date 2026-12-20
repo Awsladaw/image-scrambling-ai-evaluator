@@ -18,6 +18,7 @@ from services import storage
 from src.task_control import JobCancelled, check_cancelled, begin_commit, track_output
 from services.frozen_scramble import ScrambledTestSet, sha256
 from services.strong_original import _test_report
+from src.runtime import configure_device, model_device, TrainingPrecision, cpu_state_dict, device_metadata
 
 
 def save_checkpoint(path, value):
@@ -47,7 +48,8 @@ def build_augmentation(size):
     ])
 
 
-def matching_reference(dataset_id, source_digest, manifest_digest, iterations, epochs, batch_size, backbone_lr, head_lr):
+def matching_reference(dataset_id, source_digest, manifest_digest, iterations, epochs, batch_size, backbone_lr, head_lr,
+                       device="cpu", precision="cpu_bfloat16_training_float32_validation_and_test"):
     for previous in storage.experiments():
         p = previous.get("parameters", {})
         if (previous["status"] == "done" and previous["dataset_id"] == dataset_id
@@ -56,7 +58,10 @@ def matching_reference(dataset_id, source_digest, manifest_digest, iterations, e
             and p.get("source_split_manifest_sha256") == manifest_digest
             and p.get("iterations") == [iterations] and p.get("epochs") == epochs
             and p.get("batch_size") == batch_size and p.get("lr") == backbone_lr
-            and p.get("head_lr") == head_lr and p.get("seed") == config.SEED):
+            and p.get("head_lr") == head_lr and p.get("seed") == config.SEED
+            and p.get("device", "cpu") == device and p.get("precision") == precision
+            and p.get("torch_version") == str(torch.__version__)
+            and p.get("cuda_version") == torch.version.cuda):
             return previous
     return None
 
@@ -79,18 +84,19 @@ def validation_promotion(score, parameters):
     return score >= (metrics["best_validation_acc"], -loss), current["experiment_id"]
 
 
-def train_epoch(model, loader, optimizer, callback, use_bf16=True):
+def train_epoch(model, loader, optimizer, callback, use_bf16=True, precision=None):
     model.train()
+    device = model_device(model)
+    precision = precision or TrainingPrecision(device, cpu_bf16=use_bf16)
     loss_sum, correct, total = 0., 0, 0
     for batch, (images, labels) in enumerate(loader):
-        images = images.contiguous(memory_format=torch.channels_last)
+        images = images.to(device, memory_format=torch.channels_last)
+        labels = labels.to(device)
         optimizer.zero_grad(set_to_none=True)
-        with torch.autocast("cpu", dtype=torch.bfloat16, enabled=use_bf16):
+        with precision.autocast():
             logits = model(images)
             loss = nn.functional.cross_entropy(logits, labels, label_smoothing=.05)
-        loss.backward()
-        nn.utils.clip_grad_norm_(model.parameters(), 5.)
-        optimizer.step()
+        precision.step(loss, optimizer, model.parameters(), clip=5.)
         loss_sum += float(loss.detach()) * len(labels)
         correct += int((logits.detach().argmax(1) == labels).sum())
         total += len(labels)
@@ -101,20 +107,23 @@ def train_epoch(model, loader, optimizer, callback, use_bf16=True):
 @torch.inference_mode()
 def evaluate(model, loader, callback=None):
     model.eval()
+    device = model_device(model)
     logits, targets, loss_sum = [], [], 0.
     for batch, (images, labels) in enumerate(loader):
-        output = model(images.contiguous(memory_format=torch.channels_last)).float()
+        output = model(images.to(device, memory_format=torch.channels_last)).float()
         logits.append(output.cpu())
-        targets.append(labels)
-        loss_sum += float(nn.functional.cross_entropy(output, labels, reduction="sum"))
+        targets.append(labels.cpu())
+        loss_sum += float(nn.functional.cross_entropy(output, labels.to(device), reduction="sum"))
         if callback:
             callback(batch + 1, len(loader))
     logits, targets = torch.cat(logits), torch.cat(targets)
     return logits, targets, loss_sum / len(targets)
 
 
-def run(job, iterations=2, epochs=10, batch_size=32, backbone_lr=3e-4, head_lr=1e-3, augmentation=False):
+def run(job, iterations=2, epochs=10, batch_size=32, backbone_lr=3e-4, head_lr=1e-3, augmentation=False, device=None):
     started = time.time()
+    device = configure_device(device)
+    precision = TrainingPrecision(device, cpu_bf16=True)
     torch.set_num_threads(8)
     torch.manual_seed(config.SEED)
     np.random.seed(config.SEED)
@@ -159,7 +168,7 @@ def run(job, iterations=2, epochs=10, batch_size=32, backbone_lr=3e-4, head_lr=1
     model = models.resnet18(weights=None)
     model.fc = nn.Linear(model.fc.in_features, len(settings["classes"]))
     model.load_state_dict(torch.load(source_model, map_location="cpu", weights_only=True))
-    model = model.to(memory_format=torch.channels_last)
+    model = model.to(device, memory_format=torch.channels_last)
     optimizer = build_optimizer(model, backbone_lr, head_lr, .01)
     scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
         optimizer, mode="max", factor=.3, patience=1, threshold=.002, threshold_mode="abs", min_lr=1e-6)
@@ -176,7 +185,8 @@ def run(job, iterations=2, epochs=10, batch_size=32, backbone_lr=3e-4, head_lr=1
                   "source_model_experiment": source["id"], "source_model_sha256": source_digest,
                   "source_split_manifest_sha256": sha256(dataset["split_manifest"]),
                   "image_size": settings["image_size"], "preprocess": settings["preprocess"],
-                  "precision": "cpu_bfloat16_training_float32_validation_and_test", "num_threads": 8,
+                  "precision": precision.name + "_training_float32_validation_and_test", "num_threads": 8,
+                  **device_metadata(device),
                   "memory_format": "channels_last", "selection_split": "val",
                   "selection_criterion": "highest_accuracy_then_lowest_cross_entropy",
                   "scheduler": "ReduceLROnPlateau(val_accuracy, factor=0.3, patience=1)",
@@ -190,7 +200,8 @@ def run(job, iterations=2, epochs=10, batch_size=32, backbone_lr=3e-4, head_lr=1
             "brightness": .1, "contrast": .1, "saturation": .1,
             "applied_to": "train_only", "validation_and_test_augmented": False}
     reference = matching_reference(dataset["id"], source_digest, parameters["source_split_manifest_sha256"],
-                                   iterations, epochs, batch_size, backbone_lr, head_lr) if augmentation else None
+                                   iterations, epochs, batch_size, backbone_lr, head_lr,
+                                   str(device), parameters["precision"]) if augmentation else None
     reference_digest = sha256(Path(reference["model_bundle"]) / "model.pth") if reference else None
     parameters["comparison_reference"] = reference["id"] if reference else None
     record = {"id": experiment_id, "dataset_id": dataset["id"], "dataset_name": dataset["name"],
@@ -209,7 +220,7 @@ def run(job, iterations=2, epochs=10, batch_size=32, backbone_lr=3e-4, head_lr=1
                 job.set_progress(3 + training_span * ((epoch - 1) + .88 * batch / total_batches) / epochs,
                                  f"Arnold {iterations} 次微调：第 {epoch}/{epochs} 轮，"
                                  f"训练 {batch}/{total_batches} 批，准确率 {accuracy:.1%}，损失 {loss:.3f}")
-            train = train_epoch(model, loaders["train"], optimizer, progress)
+            train = train_epoch(model, loaders["train"], optimizer, progress, precision=precision)
             def validation_progress(batch, total_batches):
                 job.set_progress(3 + training_span * ((epoch - 1) + .88 + .12 * batch / total_batches) / epochs,
                                  f"第 {epoch}/{epochs} 轮：验证 {batch}/{total_batches} 批")
@@ -222,7 +233,7 @@ def run(job, iterations=2, epochs=10, batch_size=32, backbone_lr=3e-4, head_lr=1
             score = (val_accuracy, -val_loss)
             if best is None or score > best[0]:
                 best = (score, epoch)
-                save_checkpoint(output / "best.pth", model.state_dict())
+                save_checkpoint(output / "best.pth", cpu_state_dict(model))
             if val_accuracy > early_best + .002:
                 early_best, stale = val_accuracy, 0
             else:
@@ -230,8 +241,10 @@ def run(job, iterations=2, epochs=10, batch_size=32, backbone_lr=3e-4, head_lr=1
             scheduler.step(val_accuracy)
             storage.write_json(root / "training_history.json", history)
             save_checkpoint(root / "last_checkpoint.pth", {
-                "model": model.state_dict(), "optimizer": optimizer.state_dict(),
+                "model": cpu_state_dict(model), "optimizer": optimizer.state_dict(),
                 "scheduler": scheduler.state_dict(), "epoch": epoch, "history": history,
+                "grad_scaler": precision.scaler.state_dict(),
+                "cuda_rng_state": torch.cuda.get_rng_state_all() if device.type == "cuda" else [],
                 "torch_rng_state": torch.get_rng_state(), "shuffle_rng_state": generator.get_state(),
                 "parameters": parameters})
             record.update(completed_epochs=epoch, best_epoch=best[1], best_validation_accuracy=best[0][0])
@@ -261,7 +274,7 @@ def run(job, iterations=2, epochs=10, batch_size=32, backbone_lr=3e-4, head_lr=1
                 reference_model = models.resnet18(weights=None)
                 reference_model.fc = nn.Linear(reference_model.fc.in_features, len(settings["classes"]))
                 reference_model.load_state_dict(torch.load(reference_path, map_location="cpu", weights_only=True))
-                reference_model = reference_model.to(memory_format=torch.channels_last)
+                reference_model = reference_model.to(device, memory_format=torch.channels_last)
                 ref_logits, ref_targets, ref_loss = evaluate(reference_model, fixed_train, lambda batch, total:
                     job.set_progress(87 + 3 * batch / total, f"固定训练图评估原方案：{batch}/{total} 批"))
                 ref_metrics = json.loads((reference_path.parent / "metrics.json").read_text(encoding="utf-8"))

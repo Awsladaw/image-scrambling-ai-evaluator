@@ -36,7 +36,8 @@ class Job:
         candidate = Path(path).resolve()
         roots = [config.DATA_ROOT / 'datasets', config.UPLOAD_DIR,
                  config.RESULTS_DIR / 'experiments', config.MODEL_DIR / 'original_classifier',
-                 config.MODEL_DIR / 'scrambled_classifier']
+                 config.MODEL_DIR / 'scrambled_classifier', config.MODEL_DIR/'trained_classifier',
+                 config.MODEL_DIR/'imported_classifier']
         allowed = next((root.resolve() for root in roots
                         if candidate != root.resolve() and candidate.is_relative_to(root.resolve())), None)
         if allowed is None:
@@ -86,7 +87,7 @@ class Job:
             row = {k: getattr(self, k) for k in (
                 "id", "kind", "params", "status", "progress", "message",
                 "result", "error", "created_at", "finished_at", "cleanup_complete", "cleanup_errors")}
-            row["can_stop"] = (self.kind in ("import", "scramble", "evaluate") and
+            row["can_stop"] = (self.kind in ("import", "scramble", "evaluate", "import_model") and
                                self.status in ("pending", "running") and not self._finalizing)
             return row
 
@@ -152,7 +153,7 @@ class JobManager:
                 if job.status == "stopping":
                     return {"job_id": job.id, "status": "stopping"}
                 if (job.status not in ("pending", "running") or job._finalizing or
-                        job.kind not in ("import", "scramble", "evaluate")):
+                        job.kind not in ("import", "scramble", "evaluate", "import_model")):
                     raise BusyError("任务已结束或正在保存最终结果，当前无法停止")
                 job._stop.set()
                 job.status, job.message = "stopping", "正在停止，请等待当前图片或批次结束…"
@@ -180,6 +181,12 @@ class JobManager:
                 if cancelled:
                     job.cleanup_errors, job.cleanup_complete = cleanup_errors, not cleanup_errors
                     job.message = "已停止，本次任务生成的文件已清理" if not cleanup_errors else "已停止，部分文件清理失败"
+                    if job.params.get('training_mode')=='local_batch':
+                        job.message='已停止批次，已完成结果和训练断点已保留'
+                        job.cleanup_complete=None
+                    if job.params.get('training_mode')=='qwen_dataset_evaluation':
+                        job.message='已停止千问评估，已完成的预测已保存'
+                        job.cleanup_complete=None
                 else:
                     job.message = "失败" if error else "完成"
                 if not error and not cancelled:

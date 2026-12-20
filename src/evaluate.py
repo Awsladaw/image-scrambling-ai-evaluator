@@ -15,16 +15,17 @@ sys.path.insert(0, str(ROOT))
 
 import config  # noqa: E402
 from src.modeling import build_model, evaluate, get_dataloaders  # noqa: E402
+from src.runtime import configure_device
 
 
 def run(data_dir, weights, arch=None, device=None, image_size=None):
     arch = arch or config.ARCH
     device = device or config.DEVICE
     image_size = image_size or config.IMAGE_SIZE
-    device = torch.device(device)
+    device = configure_device(device)
 
-    model = build_model(num_classes=2, arch=arch).to(device)
-    model.load_state_dict(torch.load(weights, map_location=device))
+    model = build_model(num_classes=2, arch=arch,image_size=image_size).to(device)
+    model.load_state_dict(torch.load(weights, map_location="cpu", weights_only=True))
     _, test_loader, classes = get_dataloaders(data_dir, image_size, config.BATCH_SIZE)
     acc = evaluate(model, test_loader, device)
     print(f"[evaluate] 数据={data_dir} 类别={classes} 测试识别率={acc:.4f}")

@@ -1,188 +1,143 @@
-# 图像置乱算法 AI 安全评价系统
+# 图像置乱与分类实验平台
 
-> **Image Scrambling AI Evaluator** — Evaluate how learnable image categories remain after scrambling through controlled ResNet training and saved-model inference.
+网页提供数据集、模型训练、识别与评估、实验结果四个模块。首次启动后，请先导入自己的数据集。
 
-对二分类图像数据集进行置乱，通过原图模型、固定模型测试和置乱后微调等对照实验，分析类别信息在特定模型及训练条件下的可识别程度。系统结合准确率、宏平均精确率、召回率、F1 和混淆矩阵评估结果。
+## 使用流程
 
-<!-- 替换为你的网页界面截图：![系统界面](docs/screenshot.png) -->
+1. **导入与生成数据集**：上传含 `Cat/`、`Dog/` 的 ZIP。新导入默认训练 65%、验证 15%、测试 20%。选择原图版本、置乱算法和参数，先预览，再生成。可添加多组参数或载入对照预设，每组保存为独立数据版本。
+2. **保存与复用**：置乱结果保存为 PNG，保留类别、训练/验证/测试归属和文件 SHA256。后续训练直接读取这些图片，不会再次置乱。可单独下载所选数据集 ZIP；重新导入系统数据包时不缩放、不重新划分。
+3. **独立训练**：选择一个或多个已保存的数据版本，设置 ResNet-18、ResNet-50 或 ViT-B/16、初始化方式、轮数、批大小、学习率、优化器、权重衰减、早停和随机种子。每个版本独立训练和保存，可同时训练对应原图基线。
+4. **保存模型**：训练完成自动保存权重、输入尺寸、标准化、类别映射、置乱配置、训练参数和指标。可下载独立模型 ZIP，再导入另一套本系统继续识别或微调。
+5. **识别与评估**：加载已有模型，选择单图预测或批量测试。已经置乱的输入选择“直接读取”；原图可选择“按模型训练配置先置乱”。批量只读取 `test`，不更新模型权重，可下载评估 JSON 和逐图预测 CSV。
 
-## 核心思想
+### 千问视觉单图识别
 
-在类别均衡的二分类测试集上，均匀随机猜测的期望准确率为 **50%**：
+在阿里云百炼华北 2（北京）地域创建 API Key。打开本机项目页面，在「识别与评估」选择「千问视觉单图识别」或「千问批量评估」，输入密钥并点击「接入百炼」。密钥只保存在当前后端进程的内存里，刷新页面可以继续使用，重启服务后需要重新输入。也可以点击「移除本次密钥」。 [北京地域 API Key 页面](https://bailian.console.aliyun.com/cn-beijing/model/settings/api-key)
 
-| 识别结果 | 含义 |
-|---|---|
-| ≈ 50% | 需结合混淆矩阵检查类别偏向，并通过适应性训练判断该模型能否学习置乱后的类别信息 |
-| 明显 > 50% | 在当前实验条件下，模型仍可利用置乱图中的类别信息 |
+如果通过命令行启动，也可以预先设置环境变量。网页接入的密钥优先使用，移除后恢复使用环境变量里的密钥。
 
-将 ResNet 用作特定的模式识别评估模型。固定原图模型在置乱图上表现下降可能来自输入分布变化；50% 的准确率也可能来自几乎只预测一个类别。识别率下降不能单独证明密码安全，仍需考虑适应性训练、其他模型及逆变换等条件。
-
-## 技术栈
-
-| 环节 | 技术 |
-|---|---|
-| 置乱算法 | Python + **numpy / PIL**（Arnold 变换等） |
-| 深度学习 | **PyTorch** + **ResNet**（ResNet-18 / ResNet-50） |
-| Web 系统 | **FastAPI** + 原生前端（HTML/JS/CSS，无第三方 CDN） |
-
-## 系统架构（三层解耦）
-
-```
-① src/        领域算法层（无 Web 依赖）   ← 置乱 / 训练 / 评估 / 可视化
-② services/   编排层（无 Web 依赖）       ← 组装「导入/置乱/评估/指标」
-③ app/        表现层                      ← FastAPI + 前端，只做转发
+```powershell
+$env:DASHSCOPE_API_KEY = [System.Net.NetworkCredential]::new("", (Read-Host "输入百炼 API Key" -AsSecureString)).Password
+.\.venv\Scripts\python.exe run_web.py
 ```
 
-新增置乱算法只需改 `src/scrambling/`，复用其余模块，重复「置乱 → 训练 → 记录识别率」三步即可。
+如需使用百炼北京地域的业务空间专属入口，启动前设置 `DASHSCOPE_WORKSPACE_ID`。默认模型为 `qwen3-vl-plus`，可通过 `QWEN_VL_MODEL` 指定百炼支持的兼容视觉模型版本。已启动的服务需要在设置环境变量后重新启动。 [百炼视觉接口文档](https://help.aliyun.com/zh/model-studio/qwen-vl-compatible-with-openai)
 
-## 功能特性
+打开「识别与评估 → 千问视觉单图识别」，选择一张原图或已置乱图并点击「用千问识别」。服务保留输入的 RGB 像素及尺寸，将图片以 PNG 发送到百炼，以零样本方式预测「猫」「狗」或「无法判断」。页面显示返回标签和模型名。调用可能产生费用，结果和图片预览随单图任务记录保存在本地。
 
-- **数据导入**：上传猫狗 zip → 自动规范化 224×224 → 8:2 划分
-- **图像置乱**：多参数梯度批量置乱（带进度条）
-- **AI 评估**：ResNet 从零训练 + 识别率评估（带进度条）
-- **已保存模型测试**：在 AI 评估中选择已有模型和测试数据集，对原图、指定 Arnold 次数或二者对照进行只读推理；支持临时无损置乱和读取已保存的置乱图片。自动沿用模型输入尺寸及标准化参数，检查测试图与已知训练／验证图的 SHA256 重合，分别保存准确率、宏平均精确率／召回率／F1、混淆矩阵和逐图预测，并提供 JSON／CSV 下载。原始测试集曾用于选模型的旧模型会明确提示，完整重复检查不等于近重复检查。
-- **指标显示**：「迭代次数—识别率」曲线、各项分类指标及混淆矩阵
-- **任务互斥**：导入、置乱、训练和数据集切换串行执行，上传期间也禁止冲突操作；刷新页面自动恢复进度。
-- **停止当前任务**：顶部按钮可停止上传、导入、置乱及训练。等待当前图片或批次结束后，自动清理该任务新建的上传文件、数据版本、模型及实验输出；此前完成的数据和模型保留。清理期间禁止启动新任务，完成后显示清理结果。任务列表保留停止记录，但被清理的实验不再出现在结果列表中。最终发布结果期间按钮暂不可用，已停止的任务不会自动续跑；此规则不追溯删除改动前已停止任务的文件。
-- **数据集版本**：每次导入生成独立版本，成功后切换为当前数据集；失败时保留此前数据集。
-- **历史实验**：置乱和训练均使用独立目录，支持切换数据集、查看历史实验及对应参数，不覆盖旧权重。
+在「识别与评估 → 千问批量评估」中选择原图或置乱数据版本。默认从独立测试集固定抽取猫狗各 10 张，也可以调整范围或评估全部测试图。每张图片调用百炼一次，千问只选猫或狗。无效标签按错误计入，并单独统计。任务中断后点击「继续上次评估」可跳过已保存结果的图片。报告可以在「实验结果」查看，支持下载评估 JSON 和逐图预测 CSV。
 
-数据集保存在 `data/datasets/<版本>/`，训练记录保存在 `results/experiments/<实验编号>/`。
-已有 `data/raw`、`data/scrambled` 和 `results/arnold` 会在首次启动时登记，原文件保留。
-任务状态保存在 `data/jobs.json`；服务重启后，未完成任务会标为中断，可查看已保存的部分实验结果，但不会自动续训。
-Web 服务使用单进程运行；执行后台任务时不要同时用命令行修改相同数据。
+旧数据集没有验证集时仍能预览、生成和测试；新独立训练要求非空验证集。需要重新导入并预留验证集。已置乱数据训练和测试时须保持生成时的输入尺寸，防止缩放改变置换结构。系统目前只支持本项目定义的猫狗分类模型包，不直接接收任意第三方大模型。
 
-## 快速开始
+## 算法定义
 
-### 环境
+| 算法 | 本项目使用的具体方案 | 可调参数 |
+|---|---|---|
+| Arnold | 原有整数矩阵 `[[1,1],[1,2]]` 的模 N 像素位置映射 | 迭代次数 |
+| Logistic | float64 迭代 `x=r*x*(1-x)`，丢弃预热项，对后续序列稳定排序构造像素置换 | r、初值、预热步数、置换轮数 |
+| Lorenz | 固定步长 RK4 求解 `dx=σ(y-x), dy=x(ρ-z)-y, dz=xy-βz`，对预热后 x 序列稳定排序 | σ、ρ、β、三个初值、积分步长、预热步数、置换轮数 |
+| 元胞自动机 | 64 个二值元胞、周期边界，按 Wolfram elementary CA 规则演化；初态由 Python `Random(seed).getrandbits(64)` 确定，演化后的 64 位状态整数排序构造像素置换 | 规则编号、初态种子、预热步数、置换轮数 |
 
-当前本地验证环境为 Python 3.12 + torch 2.14.1+cpu + torchvision 0.29.1+cpu。以下 Windows 命令使用 Python 3.12 创建独立虚拟环境；当前训练服务主要使用 CPU，尚未完成 CUDA 适配。
+对固定参数及尺寸，同一组图片共用同一个位置置换，RGB 通道共同移动；轮数表示重复应用同一置换。稳定排序对重复值按原始序号处理，记录序列唯一值比例和置换 SHA256；退化参数会产生提示。四种方案均为位置置换，不修改像素值；内部实现支持精确逆变换，页面提供正向生成。新生成图片保存为无损 PNG，旧 JPG 版本仍可读取。
 
-### 1. 安装依赖
+Arnold 在 224×224 上的周期为 **24**，24 次可还原原图，次数更多不保证更难识别。Logistic、Lorenz、元胞自动机是本项目明确规定的序列排序研究方案，这些名称并不代表唯一的标准图像加密算法；也没有把它们宣称为满足密码安全要求的加密系统。跨平台浮点计算若需严格复现实验，应直接复用导出的图片数据。
+
+基础定义参考：[Logistic map](https://mathworld.wolfram.com/LogisticMap.html)、[Lorenz 微分方程示例](https://www.mathworks.com/help/optim/ug/fit-differential-equation-ode.html)、[Wolfram 元胞自动机规则](https://reference.wolfram.com/language/ref/CellularAutomaton.html)、[Sage elementary CA](https://doc.sagemath.org/html/en/reference/dynamics/sage/dynamics/cellular_automata/elementary.html)。序列转像素置换及工程参数以 `src/scrambling/registry.py` 为准。
+
+## 训练与实验解释
+
+- 初始化支持从零训练、ImageNet 预训练、已有系统模型。已有模型微调要求结构和输入尺寸匹配；新训练默认不额外增强，避免引入未记录的实验条件。
+- 验证集用于选择最佳权重和早停；最佳权重确定后评估一次独立测试集。保存每轮训练损失及训练/验证准确率。
+- 训练前检查清单是否与文件一致，并拒绝训练、验证、测试之间的精确重复。批量测试还会核对已知模型及其初始化来源的训练/验证样本，利用原图 SHA256 检查跨算法版本的数据重合。
+- 精确 SHA256 检查不能识别所有近重复图片。外部导入模型的训练样本、导入数据包声明的原图关联不一定可核实，评估记录会提示来源限制。
+- 二分类均衡数据随机猜测的期望准确率为 50%。低识别率只反映给定模型和实验条件；分类成功表示类别信息可学习，不表示重建原图或获得密钥。单个模型约 50% 不能证明密码安全。
+
+## 本地启动
+
+CPU 环境使用 Python 3.12。首次安装：
 
 ```powershell
 py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
-```
-
-### 2. 启动 Web 系统
-
-```powershell
-cd dachuang
 .\.venv\Scripts\python.exe run_web.py
 ```
 
-本项目已配置的虚拟环境可直接启动：
+打开 <http://127.0.0.1:8000/>。
+
+Windows / NVIDIA 独立 GPU 环境：
 
 ```powershell
-.\.venv\Scripts\python.exe run_web.py
+powershell -ExecutionPolicy Bypass -File .\setup_gpu.ps1
+.\.venv-gpu\Scripts\python.exe tools\check_runtime.py --require-cuda
+.\start_gpu.cmd
 ```
 
-浏览器打开 **http://127.0.0.1:8000**，依次操作：
+安装脚本从 PyTorch 官方 CUDA 12.8 源安装 torch 2.11.0 / torchvision 0.26.0。已在 RTX 4060 Laptop GPU 上验证训练及推理；CPU `.venv` 与 GPU `.venv-gpu` 相互独立。
 
-1. **数据导入**：上传猫狗数据集 zip（内含 `Cat/`、`Dog/` 文件夹）；
-2. **图像置乱**：勾选参数梯度 → 点「开始置乱」；
-3. **AI 评估**：选择「使用已保存模型测试」或「重新训练并评估」，配置模型、数据集及测试条件后开始；新安装尚无模型时先训练；
-4. **指标显示**：查看曲线、分类指标和混淆矩阵；已保存模型测试可下载 JSON 汇总和 CSV 逐图预测。
+页面顶部可选自动、GPU 或 CPU。自动模式优先使用 GPU；显式选择不可用 GPU 时报错。训练使用 CUDA FP16 自动混合精度及梯度缩放，验证、测试和推理使用 FP32、禁用 TF32。CPU 训练支持可用的 BF16；保存权重统一为 CPU 张量，可以跨设备读取。显存不足时降低批大小；ViT-B/16 建议从小批大小开始，输入尺寸须为 16 的倍数，ImageNet 预训练版本固定为 224。首次使用 ImageNet 初始化可能需要下载权重，已有模型识别不下载、不重新训练。
 
-### 3. 命令行方式（可选）
+服务单进程运行，避免同时用命令行修改同一份数据。后台任务互斥；停止会等待当前图片/批次结束，再清理该任务新建输出，保留此前完成的数据、模型和历史。提交最终结果时停止按钮暂不可用。刷新页面可恢复任务状态；重启后未完成任务标为中断，不会自动续训。
+
+## 保存位置与包格式
+
+### 本机批量对照
+
+使用 GPU 环境启动服务后，可一次提交 ResNet-18 的原图与四算法对照：
 
 ```powershell
-# 一键跑完整流程（下载数据→置乱→训练→出曲线）
-.\.venv\Scripts\python.exe run_step1.py --max-per-class 60 --arch resnet18 --epochs 3
-
-# 分步执行
-.\.venv\Scripts\python.exe -m src.data.prepare --max-per-class 60          # 下载/规范化数据
-.\.venv\Scripts\python.exe -m src.scrambling.batch_scramble                # 批量置乱
-.\.venv\Scripts\python.exe -m src.train --data data/scrambled/arnold_06 --out models/arnold_06  # 训练
-.\.venv\Scripts\python.exe -m src.visualize --algo arnold                  # 汇总可视化
+.\.venv-gpu\Scripts\python.exe tools\local_batch.py
+.\.venv-gpu\Scripts\python.exe tools\local_batch.py --status
 ```
 
-## 实验结果示例
+默认先另建去重、排除冲突标签并含独立验证集的原图版本，保存四算法 PNG；用同源的训练2000张、验证500张小样本比较三个学习率，候选训练不读取测试集。选定同架构共用学习率后，训练种子42的五个正式模型（最多15轮、早停5轮），再进行5×5测试。`--seeds 42 43 44` 可增加重复实验。原始数据保留。结果清单为 `results/batches/<批次编号>/state.json` 和 `summary.csv`，正式模型仍登记在 `models/trained_classifier/`。
 
-本地合成二分类数据（水平条纹 vs 垂直条纹）验证：
+批次与网页其他修改任务互斥，顶部展示阶段进度。停止整个批次会保留已完成结果和训练检查点，仅清理尚未发布的数据生成阶段；这一行为区别于普通单任务停止后的新输出清理。电脑重启后，先启动 GPU 服务，再使用相同参数恢复：
 
-| 数据 | 识别率 |
+```powershell
+.\.venv-gpu\Scripts\python.exe tools\local_batch.py --resume <批次编号>
+```
+
+检查点包含模型、优化器、混合精度缩放及随机数状态，在每个完整轮次结束后保存；未完成轮次恢复时重跑。已完成的候选和正式模型直接复用。批次在本机后台服务运行，关闭浏览器不影响训练；电脑关机或手动睡眠会中断训练。批次不自动关闭电脑。只操作本机，不控制 AutoDL 实例。
+
+| 内容 | 位置 |
 |---|---|
-| 原始图（未置乱） | 100% |
-| Arnold 2 次置乱 | 66.7% |
-| Arnold 6 次置乱 | 50%（随机猜测水平） |
+| 数据版本目录、清单与索引 | `data/datasets/<数据编号>/`、`data/catalog.json` |
+| 新生成置乱 PNG | `data/datasets/<原图编号>/scrambles/<生成编号>/<参数版本>/` |
+| 新独立训练模型 | `models/trained_classifier/<实验编号>/` |
+| 导入的模型 | `models/imported_classifier/<模型编号>/` |
+| 原有正式模型 | `models/original_classifier/`、`models/scrambled_classifier/` |
+| 实验指标、历史、权重与清单 | `results/experiments/<实验编号>/` |
+| 任务状态 | `data/jobs.json` |
 
-以上是早期小样本运行示例，不能用于判断密码安全；正式结论应参考对应实验的样本量及评估方式。
+新置乱数据版本的 `raw_dir` 指向已生成图片，目录只保存一次；目录名不是原图标志，版本 `kind` 才区分原图与置乱数据。生成新版本不改变原始划分，不覆盖旧版本。
 
-## 关键技术发现
+**数据 ZIP** 包含 `DATASET_INFO.json`、相对路径 `split_manifest.json` 及 `data/{train,val,test}/{cat,dog}/图片`，导入时检查数量、尺寸、校验和与划分。**模型 ZIP** 包含 `model.pth`、`config.json`，以及存在的 `metrics.json`、`training_config.json`、说明。包内携带类别映射、预处理和置乱配置；导入只接受支持的固定结构，使用 PyTorch `weights_only=True` 加载。
 
-**Arnold 变换周期 T(224) = 24**：迭代满 24 次图像完全还原。参数梯度取 `[2, 4, 6, 8, 10, 12]` 作比较，识别难度不保证随次数单调变化。
+下载只打包选中数据版本或模型，不带 Python 环境、安装包、其他版本及缓存。PNG 本身和权重体积较大，ZIP 使用原字节存储以保留内容；下载临时 ZIP 在传输结束后清理。
 
-## 高识别率原图模型
+迁移到 AutoDL 等 Linux 环境时，安装适配 GPU 的 PyTorch 和项目依赖，运行 `python tools/check_runtime.py --require-cuda` 后启动项目，通过页面导入数据 ZIP 和模型 ZIP。不要直接使用带 Windows 绝对路径的旧 `catalog.json`。
 
-原图模型训练服务使用 ImageNet 预训练 ResNet-18 固定特征，
-在独立的 6000 张训练图、1000 张验证图上比较分类头正则参数，最后评估 2000 张测试图。
-这是迁移学习实验，与从零训练的置乱评估分开记录；此前实验使用过的图片会从候选数据中排除。
-完整划分清单、调参结果及测试预测会保存到对应实验目录。
+## 代码入口
 
-模型导出到 `models/original_classifier/<实验编号>/`，包括 `model.pth`、`config.json`、`metrics.json`。
-默认模型位置由 `models/original_classifier.json` 记录。使用保存的参数识别一张新图片：
+- `src/scrambling/registry.py`：四算法、参数校验、预设、置换与逆变换。
+- `src/scrambling/batch_scramble.py`：保留划分批量输出 PNG。
+- `src/modeling.py`、`src/train.py`、`src/metrics.py`、`src/runtime.py`：模型、训练、指标和设备。
+- `services/pipeline.py`、`storage.py`：数据导入、生成与版本登记。
+- `services/training.py`：选择保存的数据版本独立训练、保存模型包。
+- `services/artifacts.py`：数据和模型的 ZIP 导入导出。
+- `services/inference.py`、`saved_evaluation.py`：预览、单图预测和批量测试。
+- `services/job_manager.py`：任务互斥、进度、取消与清理。
+- `app/routes.py`、`app/static/`：接口和四模块页面。
 
-```powershell
-.\.venv\Scripts\python.exe tools\predict_original.py "D:\path\image.jpg"
-```
+主要新接口：`POST /api/scramble/preview`、`POST /api/scramble`、`POST /api/train`、`POST /api/predict`、`POST /api/evaluate/saved`、`POST /api/models/import`、`GET /api/datasets/{id}/download`、`GET /api/models/{id}/download`。数据集、模型和实验分别选择，旧 API 保留兼容。
 
-`--bundle` 可指定其他导出目录。预测时无需下载预训练权重或再次训练。
-
-固定模型对照服务直接加载上述模型，使用其原实验的同一批独立测试图。
-按已勾选的次数在内存中作 Arnold 像素置乱，避免 JPEG 再压缩干扰比较；不训练、不调参。
-同时复测原图基线，并核对测试文件和模型的 SHA256。结果按新实验保存，包含
-`summary.csv`、`test_predictions.csv`、各条件的混淆矩阵和 `comparison.png`。
-
-固定原图模型的准确率下降只反映它面对置乱输入的性能变化，不能证明密码安全，
-也不能代表掌握逆变换或使用置乱样本重新训练的攻击者。
-
-## 在置乱图片上微调
-
-Arnold 2 次置乱模型训练服务沿用原模型的数据划分，以原图模型初始化，
-用置乱训练图片微调全部 ResNet-18 层。验证集用于降低学习率、选最佳轮次和早停，
-模型确定后只进行一次最终测试。所有变体留在原图所属划分中，不做逆变换或 JPEG 再压缩。
-训练采用 CPU BF16，验证及测试采用 FP32；每轮保存训练曲线、最佳权重及最后一轮训练状态。
-
-置乱模型单独保存到 `models/scrambled_classifier/<实验编号>/`，默认位置记录在
-`models/scrambled_classifier.json`，不会替换原图模型。预测已有 224×224 置乱图：
-
-```powershell
-.\.venv\Scripts\python.exe tools\predict_scrambled.py "D:\path\scrambled.png"
-```
-
-若输入的是原图，添加 `--from-original`，工具会先执行模型对应的置乱变换，再分类。
-仅对模型训练时的固定变换进行验证，不代表对其他置乱算法或次数具有相同效果。
-
-数据增强对照模型只改变训练增强：原图先 RandomResizedCrop（面积 0.85–1.0、
-宽高比 0.9–1.1）、50% 水平翻转、轻微颜色调整（亮度/对比度/饱和度各 0.1），
-然后 Arnold 置乱。验证和测试不增强，划分和其余训练设置沿用无增强基线。
-`augmentation_comparison.json` 记录在相同固定训练图上评估的两个模型及验证、测试成绩；
-增强训练过程中的准确率与无增强训练准确率不直接比较。新模型总会单独导出，
-只有验证表现更优或相同才替换默认置乱模型；增强模型位置另存于
-`models/scrambled_classifier_augmented.json`，测试成绩不参与默认模型选择。
-
-上述专项训练服务保留在后端，页面已统一为常规训练和已保存模型测试两个入口。
-代码仓库不包含数据集、模型权重及本地实验产物；已有模型测试需先在本地生成模型和数据记录。
-
-## 回归检查
+## 验证
 
 ```powershell
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
+.\.venv-gpu\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
-工作区回归检查使用独立临时目录，覆盖任务停止与清理、版本管理、模型复用、指标导出及数据重合校验。`tests/test_pipeline.py` 是另行运行的端到端脚本，会生成合成数据并执行训练。
+检查使用隔离临时目录，覆盖四算法双射与精确逆变换、数据划分及无损保存、独立训练、包往返、单图/批量识别、样本重合检查、停止清理、旧模型兼容、真实 CUDA 训练和跨设备权重读取。CUDA 专项在 CPU 环境自动跳过。`tests/test_pipeline.py` 是另外执行的端到端脚本。
 
-## Roadmap
-
-- [x] Arnold 变换置乱与评估
-- [ ] Logistic 混沌置乱
-- [ ] Lorenz 混沌置乱
-- [ ] 元胞自动机置乱
-- [ ] ViT 模型对比验证
-- [ ] 多数据集泛化验证
-
-## License
-
-[MIT](./LICENSE)
+仓库不包含正式数据、模型权重、虚拟环境和本地实验产物。[MIT License](./LICENSE)。

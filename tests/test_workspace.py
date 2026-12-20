@@ -1,7 +1,9 @@
 """版本保存、任务互斥和刷新恢复的回归检查；只操作临时工作区。"""
 import asyncio
+import base64
 import io
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -21,9 +23,10 @@ from services import pipeline, storage
 from services.job_manager import BusyError, JobManager
 from app import routes
 from app.main import app
+from services import qwen_vision
 
 
-async def request(method, path, body=b"", content_type="application/json", raw=False):
+async def request(method, path, body=b"", content_type="application/json", raw=False, headers=()):
     messages = []
     sent = False
 
@@ -41,7 +44,7 @@ async def request(method, path, body=b"", content_type="application/json", raw=F
     await app({"type": "http", "asgi": {"version": "3.0", "spec_version": "2.4"},
                "http_version": "1.1", "method": method, "scheme": "http",
                "path": route, "raw_path": route.encode(), "query_string": query.encode(),
-               "headers": [(b"content-type", content_type.encode())],
+               "headers": [(b"content-type", content_type.encode()), *headers],
                "server": ("testserver", 80), "client": ("127.0.0.1", 1234)}, receive, send)
     status = next(m["status"] for m in messages if m["type"] == "http.response.start")
     payload = b"".join(m.get("body", b"") for m in messages if m["type"] == "http.response.body")
@@ -57,7 +60,7 @@ class WorkspaceTests(unittest.TestCase):
         self.config_patch = patch.multiple(
             config, DATA_ROOT=data, RAW_DIR=data / "raw", SCRAMBLED_DIR=data / "scrambled",
             RESULTS_DIR=self.root / "results", MODEL_DIR=self.root / "models",
-            UPLOAD_DIR=data / "uploads", IMAGE_SIZE=16)
+            UPLOAD_DIR=data / "uploads", IMAGE_SIZE=16, DEVICE="cpu")
         self.config_patch.start()
         self.manager = JobManager(state_file=data / "jobs.json")
         self.manager_patch = patch.object(routes, "job_manager", self.manager)
@@ -90,6 +93,165 @@ class WorkspaceTests(unittest.TestCase):
     def import_data(self):
         pipeline.import_dataset(self.source)
         return storage.active_dataset()
+
+    def test_qwen_single_image_prediction(self):
+        image_path = self.source / "Cat" / "0.png"
+        with (
+            patch.dict(os.environ, {"DASHSCOPE_API_KEY": "test-key", "QWEN_VL_MODEL": "",
+                                    "DASHSCOPE_WORKSPACE_ID": ""}),
+            patch.object(qwen_vision.http.client, "HTTPSConnection") as connection,
+        ):
+            response = connection.return_value.getresponse.return_value.__enter__.return_value
+            response.status = 200
+            response.read.return_value = json.dumps({
+                "model": "qwen3-vl-plus",
+                "choices": [{"message": {"content": "unknown\n"}}],
+            }).encode()
+            code, settings = self.api("GET", "/api/config")
+            self.assertEqual(code, 200)
+            self.assertEqual(settings["qwen_vision"],
+                             {"configured": True, "model": "qwen3-vl-plus", "session_key": False})
+            self.assertNotIn("test-key", json.dumps(settings))
+            self.assertEqual(self.api("POST", "/api/predict/qwen")[0], 415)
+            connection.assert_not_called()
+            code, accepted = asyncio.run(request(
+                "POST", "/api/predict/qwen", image_path.read_bytes(), "image/png"))
+            self.assertEqual(code, 200)
+            job = self.wait(self.manager.get(accepted["job_id"]))
+            self.assertEqual(job["status"], "done", job["error"])
+            self.assertEqual(job["result"]["prediction"], "unknown")
+            self.assertNotIn("probabilities", job["result"])
+            self.assertNotIn("test-key", json.dumps(job))
+            connection.assert_called_once_with("dashscope.aliyuncs.com", timeout=45)
+            sent = connection.return_value.request.call_args
+            self.assertEqual(sent.args, ("POST", "/compatible-mode/v1/chat/completions"))
+            self.assertEqual(sent.kwargs["headers"]["Authorization"], "Bearer test-key")
+            messages = json.loads(sent.kwargs["body"])["messages"]
+            self.assertNotIn(image_path.name, json.dumps(messages))
+            data_url = messages[0]["content"][0]["image_url"]["url"]
+            self.assertEqual(data_url, job["result"]["processed_image"])
+            decoded = base64.b64decode(data_url.split(",", 1)[1])
+            with Image.open(io.BytesIO(decoded)) as sent_image, Image.open(image_path) as original:
+                self.assertEqual(sent_image.tobytes(), original.tobytes())
+
+            code, accepted = asyncio.run(request(
+                "POST", "/api/predict/qwen?force_choice=true", image_path.read_bytes(), "image/png"))
+            self.assertEqual(code, 200)
+            forced_job = self.wait(self.manager.get(accepted["job_id"]))
+            self.assertTrue(forced_job["params"]["force_choice"])
+            self.assertEqual(forced_job["status"], "error")
+            self.assertIn("千问未返回有效的猫狗标签", forced_job["error"])
+            sent_payload = json.loads(connection.return_value.request.call_args.kwargs["body"])
+            forced_prompt = sent_payload["messages"][0]["content"][1]["text"]
+            self.assertIn("必须从 cat 和 dog 中选一个", forced_prompt)
+
+    def test_qwen_requires_key_before_accepting_upload(self):
+        with patch.dict(os.environ, {"DASHSCOPE_API_KEY": ""}):
+            code, reply = self.api("POST", "/api/predict/qwen")
+            self.assertEqual(code, 503)
+            self.assertIn("API Key", reply["detail"])
+            self.assertFalse(self.manager.list())
+
+    def test_qwen_distinguishes_image_rejections_from_other_http_errors(self):
+        with patch.object(qwen_vision.http.client, "HTTPSConnection") as connection:
+            response = connection.return_value.getresponse.return_value.__enter__.return_value
+            response.status = 400
+            response.read.return_value = b'{"error":{"code":"data_inspection_failed"}}'
+            with self.assertRaises(qwen_vision.ImageRejected):
+                qwen_vision.classify("data:image/png;base64,AA==", "test-key", "qwen3-vl-plus")
+            response.read.return_value = b'{"error":{"code":"model_not_found"}}'
+            with self.assertRaisesRegex(ValueError, "model_not_found") as failure:
+                qwen_vision.classify("data:image/png;base64,AA==", "test-key", "qwen3-vl-plus")
+            self.assertNotIsInstance(failure.exception, qwen_vision.ImageRejected)
+
+    def test_qwen_web_key_enables_inference_without_restart(self):
+        path = "/api/qwen/credentials"
+        submitted = "test-session-key"
+        data = json.dumps({"api_key": submitted}).encode()
+        host = (b"host", b"127.0.0.1:56251")
+        origin = (b"origin", b"http://127.0.0.1:56251")
+        with (
+            patch.dict(os.environ, {"DASHSCOPE_API_KEY": ""}),
+            patch.object(qwen_vision, "_session_api_key", ""),
+            patch.object(qwen_vision, "classify", return_value=("cat", "qwen3-vl-plus")) as classify,
+        ):
+            code, _ = asyncio.run(request("PUT", path, data,
+                                          headers=(host, (b"origin", b"http://example.org"))))
+            self.assertEqual(code, 403)
+            self.assertFalse(qwen_vision.settings()["configured"])
+            malformed_key = json.dumps({"api_key": "bad\x1bkey"}).encode()
+            code, invalid = asyncio.run(request("PUT", path, malformed_key,
+                                                headers=(host, origin)))
+            self.assertEqual(code, 422)
+            self.assertNotIn("bad", json.dumps(invalid))
+            code, status = asyncio.run(request("PUT", path, data, headers=(host, origin)))
+            self.assertEqual(code, 200)
+            self.assertTrue(status["configured"])
+            self.assertTrue(status["session_key"])
+            self.assertNotIn(submitted, json.dumps(status))
+            image = (self.source / "Cat" / "0.png").read_bytes()
+            code, accepted = asyncio.run(request("POST", "/api/predict/qwen", image, "image/png"))
+            self.assertEqual(code, 200)
+            job = self.wait(self.manager.get(accepted["job_id"]))
+            self.assertEqual(job["status"], "done", job["error"])
+            self.assertEqual(classify.call_args.args[1], submitted)
+            code, status = self.api("GET", "/api/status")
+            self.assertEqual(code, 200)
+            self.assertTrue(status["qwen_vision"]["session_key"])
+            self.assertNotIn(submitted, json.dumps(status))
+            self.assertNotIn(submitted, (config.DATA_ROOT / "jobs.json").read_text(encoding="utf-8"))
+            code, status = asyncio.run(request("PUT", path, b'{"api_key": null}', headers=(host, origin)))
+            self.assertEqual(code, 200)
+            self.assertFalse(status["configured"])
+            self.assertEqual(self.api("POST", "/api/predict/qwen")[0], 503)
+
+    def test_qwen_dataset_evaluation_resumes_and_exports_metrics(self):
+        dataset = self.import_data()
+        code, body = self.api("GET", "/api/evaluate/qwen/datasets")
+        self.assertEqual(code, 200)
+        self.assertEqual([row["id"] for row in body["datasets"]], [dataset["id"]])
+        request_body = {"dataset_id": dataset["id"], "per_class": 10}
+        replies = [
+            ("cat", "qwen3-vl-plus"),
+            ValueError("网络中断"),
+            qwen_vision.ImageRejected("百炼拒绝当前图片的请求（HTTP 400）"),
+        ]
+        with (
+            patch.dict(os.environ, {"DASHSCOPE_API_KEY": "test-key", "QWEN_VL_MODEL": ""}),
+            patch.object(qwen_vision, "classify", side_effect=replies) as classify,
+        ):
+            code, response = self.api("POST", "/api/evaluate/qwen", request_body)
+            self.assertEqual(code, 200)
+            job = self.wait(self.manager.get(response["job_id"]))
+            self.assertEqual(job["status"], "error")
+            record = storage.experiments()[0]
+            experiment_id = record["id"]
+            self.assertEqual(record["processed"], 1)
+            code, response = self.api("POST", "/api/evaluate/qwen", {
+                **request_body, "resume_experiment_id": experiment_id,
+            })
+            self.assertEqual(code, 200)
+            job = self.wait(self.manager.get(response["job_id"]))
+            self.assertEqual(job["status"], "done", job["error"])
+            self.assertEqual(job["result"]["experiment_id"], experiment_id)
+            self.assertEqual(classify.call_count, 3)
+            self.assertEqual(classify.call_args_list[1], classify.call_args_list[2])
+            for call in classify.call_args_list:
+                self.assertTrue(call.kwargs["force_choice"])
+
+        code, body = self.api("GET", f"/api/metrics?experiment_id={experiment_id}")
+        self.assertEqual(code, 200)
+        row, = body["rows"]
+        self.assertEqual(row["classes"], ["cat", "dog"])
+        self.assertEqual(row["prediction_classes"], ["cat", "dog", "无效回复"])
+        self.assertEqual(row["total"], 2)
+        self.assertEqual(row["invalid_predictions"], 1)
+        self.assertEqual(row["rejected_requests"], 1)
+        self.assertEqual(sum(sum(row) for row in row["confusion_matrix"]), 2)
+        code, csv_bytes = asyncio.run(request(
+            "GET", f"/api/evaluations/{experiment_id}/download/predictions", raw=True))
+        self.assertEqual(code, 200)
+        self.assertIn(b"invalid,0", csv_bytes)
 
     @staticmethod
     def fake_train(**kwargs):
@@ -287,7 +449,7 @@ class WorkspaceTests(unittest.TestCase):
         self.import_data()
         pipeline.run_scramble(iterations=[2])
         old = storage.active_dataset()
-        sample = next(Path(old['scrambled_dir']).rglob('*.jpg'))
+        sample = next(Path(old['scrambled_dir']).rglob('*.png'))
         before = sample.read_bytes()
         versions = set(Path(old['scrambled_dir']).parent.iterdir())
         job = self.manager.reserve('scramble', {})
@@ -438,7 +600,7 @@ class WorkspaceTests(unittest.TestCase):
         self.import_data()
         pipeline.run_scramble(iterations=[2])
         old = storage.active_dataset()
-        sample = next(Path(old["scrambled_dir"]).rglob("*.jpg"))
+        sample = next(Path(old["scrambled_dir"]).rglob("*.png"))
         contents = sample.read_bytes()
         pipeline.run_scramble(iterations=[4])
         self.assertNotEqual(storage.active_dataset()["scramble_id"], old["scramble_id"])
@@ -518,7 +680,7 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(len(models), 1)
         self.assertEqual(models[0]['id'], model_id)
         self.assertNotIn('_path', models[0])
-        with patch.object(saved_evaluation, 'build_model', side_effect=lambda *args: Tiny()):
+        with patch.object(saved_evaluation, 'build_model', side_effect=lambda *args, **kwargs: Tiny()):
             code, response = self.api('POST', '/api/evaluate/saved', {'model_id': model_id,
                 'dataset_id': dataset['id'], 'conditions': 'both', 'iterations': [2], 'batch_size': 2})
             self.assertEqual(code, 200)
@@ -566,7 +728,7 @@ class WorkspaceTests(unittest.TestCase):
         from services import saved_evaluation
         dataset, bundle, model_id, Tiny = self.saved_model_fixture()
         pipeline.run_scramble(iterations=[2])
-        with patch.object(saved_evaluation, 'build_model', side_effect=lambda *args: Tiny()), \
+        with patch.object(saved_evaluation, 'build_model', side_effect=lambda *args, **kwargs: Tiny()), \
              patch.object(saved_evaluation, 'scramble', side_effect=AssertionError('double scramble')):
             code, response = self.api('POST', '/api/evaluate/saved', {'model_id': model_id,
                 'dataset_id': dataset['id'], 'conditions': 'scrambled', 'iterations': [2], 'input_source': 'saved'})

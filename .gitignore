@@ -3,6 +3,7 @@ __pycache__/
 *.py[cod]
 *.egg-info/
 .venv/
+.venv-gpu/
 venv/
 .pytest_cache/
 
@@ -13,6 +14,14 @@ models/
 *.pth
 *.ckpt
 *.zip
+*.pt
+*.onnx
+*.safetensors
+*.parquet
+*.tar
+*.tar.gz
+*.key
+*.pem
 
 # IDE / 编辑器
 .vscode/

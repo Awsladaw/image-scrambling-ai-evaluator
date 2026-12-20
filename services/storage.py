@@ -76,6 +76,16 @@ def publish_dataset(dataset):
         write_json(config.DATA_ROOT / "catalog.json", c)
 
 
+def publish_generated(source_id, children, **changes):
+    """一次发布全部生成版本，保持原图选中状态，避免半完成版本进入选择列表。"""
+    with _lock:
+        c = _catalog()
+        source = next(d for d in c['datasets'] if d['id']==source_id)
+        source.update(changes)
+        c['datasets'].extend(children)
+        write_json(config.DATA_ROOT/'catalog.json',c)
+
+
 def update_dataset(dataset_id, **changes):
     with _lock:
         c = _catalog()

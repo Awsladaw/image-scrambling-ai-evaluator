@@ -1,9 +1,11 @@
 # 图像置乱算法 AI 安全评价平台 —— 依赖清单
 # 当前本地验证环境：Python 3.12 / torch 2.14.1+cpu / torchvision 0.29.1+cpu
-torch>=2.0
-torchvision>=0.15
+# 独立 GPU 环境：torch 2.11.0+cu128 / torchvision 0.26.0+cu128
+torch>=2.3
+torchvision>=0.18
 numpy>=1.24
 Pillow>=9.0
+cryptography>=41.0      # AES-GCM 密文图像对照实验
 matplotlib>=3.5         # 仅可视化绘图需要，缺失时平台会降级为仅输出 CSV
 # Web 系统（FastAPI + 前端）
 fastapi>=0.110

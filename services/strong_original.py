@@ -19,6 +19,7 @@ from torchvision import datasets, models
 import config
 from services import storage
 from src.modeling import get_transforms
+from src.runtime import configure_device, model_device, cpu_state_dict, device_metadata
 from src.task_control import JobCancelled, check_cancelled, begin_commit, track_output
 
 
@@ -134,10 +135,11 @@ def _prepare_dataset(job):
 
 @torch.inference_mode()
 def _features(backbone, loader, job, start, end, label):
+    device = model_device(backbone)
     features, targets = [], []
     for index, (images, labels) in enumerate(loader):
         check_cancelled(job)
-        features.append(backbone(images).cpu())
+        features.append(backbone(images.to(device)).cpu())
         targets.append(labels)
         job.set_progress(start + (end - start) * (index + 1) / len(loader),
                          f"{label} {index + 1}/{len(loader)} 批")
@@ -173,8 +175,9 @@ def _test_report(logits, targets, classes):
             "per_class": per_class}
 
 
-def run(job):
+def run(job, device=None):
     started = time.time()
+    device = configure_device(device)
     torch.set_num_threads(min(8, torch.get_num_threads()))
     torch.manual_seed(config.SEED)
     job.set_progress(0, "准备独立原图数据，排除此前实验使用的图片…")
@@ -192,6 +195,7 @@ def run(job):
                   "solver": "LBFGS", "max_iterations": 80, "head_learning_rate": 1.0,
                   "penalties": [1e-5, 1e-4, 1e-3, 1e-2, 1e-1, 1.0],
                   "selection_split": "val", "seed": config.SEED,
+                  **device_metadata(device), "feature_precision": "float32", "head_device": "cpu",
                   "preprocess": {"resize": [224, 224], "mean": [.485, .456, .406],
                                  "std": [.229, .224, .225]}, "augmentation": "none"}
     record = {"id": experiment_id, "dataset_id": dataset["id"], "dataset_name": dataset["name"],
@@ -202,7 +206,7 @@ def run(job):
     try:
         torch.hub.set_dir(str(config.DATA_ROOT / "cache" / "torch"))
         weights = models.ResNet18_Weights.IMAGENET1K_V1
-        backbone = models.resnet18(weights=weights).eval()
+        backbone = models.resnet18(weights=weights).to(device).eval()
         backbone.fc = nn.Identity()
         for parameter in backbone.parameters():
             parameter.requires_grad_(False)
@@ -235,7 +239,7 @@ def run(job):
             if best is None or (accuracy, -loss) > (best[0], -best[1]):
                 best = (accuracy, loss, head, trial)
                 saved_head = fuse_head(head, mean, scale)
-                saved_weights = dict(backbone.state_dict())
+                saved_weights = cpu_state_dict(backbone)
                 saved_weights.update({"fc." + key: value for key, value in saved_head.state_dict().items()})
                 torch.save(saved_weights, output / "best.pth")
         validation_accuracy, _, head, selected = best
@@ -247,7 +251,7 @@ def run(job):
             logits = fused(test_x)
         report = _test_report(logits, test_y, image_sets["train"].classes)
         backbone.fc = fused
-        torch.save(backbone.state_dict(), output / "best.pth")
+        torch.save(cpu_state_dict(backbone), output / "best.pth")
         metrics = {"arch": "resnet18", "classes": image_sets["train"].classes,
                    "best_test_acc": report["accuracy"], "best_validation_acc": validation_accuracy,
                    "selection_split": "val", "test_evaluated_once": True,

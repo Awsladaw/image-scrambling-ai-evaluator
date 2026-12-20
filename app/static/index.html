@@ -1,158 +1,123 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>图像置乱算法 AI 安全评价系统</title>
-  <link rel="stylesheet" href="style.css?v=4">
-</head>
-<body>
-  <header class="topbar">
-    <h1>图像置乱算法 AI 安全评价系统</h1>
-    <p class="subtitle">导入数据集 → 置乱 → AI 评估 → 指标显示（大模型识别率是否接近 50%）</p>
-  </header>
-
-  <main class="grid">
-    <div class="task-panel wide">
-      <div id="task-notice" class="task-notice" role="status" aria-live="polite">正在连接服务…</div>
-      <button id="btn-stop-task" class="btn danger" disabled>停止当前任务</button>
-    </div>
-
-    <!-- 模块① 数据导入 -->
-    <section class="card">
-      <h2><span class="badge">①</span> 数据导入</h2>
-      <label for="dataset-select">已保存的数据集</label>
-      <div class="row">
-        <select id="dataset-select" class="history-select" data-mutates><option value="">暂无数据集</option></select>
-        <button id="btn-select-dataset" class="btn" data-mutates disabled>切换数据集</button>
-      </div>
-      <p id="dataset-info" class="hint">暂无数据集</p>
-      <p class="hint">上传猫狗数据集 zip（内含 Cat / Dog 两个文件夹），自动规范化 224×224 并按 8:2 划分。</p>
-      <p class="hint">每次导入保存为新版本，历史数据、置乱版本和实验结果均保留。</p>
-      <input type="file" id="import-file" accept=".zip" data-mutates>
-      <div class="row">
-        <label>每类图片数上限
-          <input type="number" id="max-per-class" placeholder="留空=全量" min="3" data-mutates>
-        </label>
-        <button id="btn-import" class="btn primary" data-mutates disabled>导入数据集</button>
-      </div>
-      <div class="status" id="import-status">未导入</div>
-      <div class="progress"><div class="bar" id="import-bar"></div></div>
-    </section>
-
-    <!-- 模块② 图像置乱 -->
-    <section class="card">
-      <h2><span class="badge">②</span> 图像置乱</h2>
-      <p class="hint">选择算法与参数梯度，点击按钮批量置乱（Arnold 周期 T=24，参数取半周期内）。</p>
-      <div class="row">
-        <label>算法
-          <select id="algo" data-mutates><option value="arnold">Arnold 变换</option></select>
-        </label>
-      </div>
-      <div id="iterations" class="chips"></div>
-      <button id="btn-scramble" class="btn primary" data-mutates disabled>开始置乱</button>
-      <div class="status" id="scramble-status">未置乱</div>
-      <div class="progress"><div class="bar" id="scramble-bar"></div></div>
-    </section>
-
-    <!-- 模块③ AI 评估 -->
-    <section class="card">
-      <h2><span class="badge">③</span> AI 评估</h2>
-      <label for="evaluation-mode">评估方式</label>
-      <select id="evaluation-mode" class="history-select" data-mutates>
-        <option value="saved">使用已保存模型测试</option>
-        <option value="train">重新训练并评估</option>
-      </select>
-      <div id="saved-options">
-        <label for="saved-model">选择已训练模型</label>
-        <select id="saved-model" class="history-select" data-mutates><option value="">正在加载模型…</option></select>
-        <p id="saved-model-info" class="hint"></p>
-        <label for="evaluation-dataset">选择测试数据集（仅使用 test 部分）</label>
-        <select id="evaluation-dataset" class="history-select" data-mutates><option value="">正在加载数据集…</option></select>
-        <div class="row">
-          <label>测试内容
-            <select id="evaluation-conditions" class="mode-select" data-mutates>
-              <option value="both">原图 + 置乱图对照</option>
-              <option value="original">仅原图</option>
-              <option value="scrambled">仅置乱图</option>
-            </select>
-          </label>
-          <label>测试批大小 <input type="number" id="evaluation-batch-size" value="32" min="1" max="128" data-mutates></label>
-        </div>
-        <div id="saved-input-options">
-          <label for="evaluation-input">置乱图来源</label>
-          <select id="evaluation-input" class="history-select" data-mutates>
-            <option value="lossless">临时无损置乱（无需提前生成文件）</option>
-            <option value="saved">读取此数据集已保存的置乱图片</option>
-          </select>
-          <p class="hint">选择本次测试的 Arnold 次数：</p>
-          <div id="evaluation-iterations" class="chips"></div>
-        </div>
-        <p id="evaluation-preview" class="hint"></p>
-      </div>
-      <div id="train-options" hidden>
-      <p class="hint">从零训练 ResNet 二分类器（原始基线 + 已保存的各置乱变体），计算测试集识别率。训练后的模型会加入可选列表。</p>
-      <div class="row">
-        <label>模型
-          <select id="arch" data-mutates>
-            <option value="resnet18">ResNet-18（快）</option>
-            <option value="resnet50">ResNet-50</option>
-          </select>
-        </label>
-        <label>轮数 <input type="number" id="epochs" value="3" min="1" data-mutates></label>
-      </div>
-      <div class="row">
-        <label>批大小 <input type="number" id="batch-size" value="16" min="1" data-mutates></label>
-        <label>学习率 <input type="number" id="lr" value="0.001" step="0.0001" min="0.000001" data-mutates></label>
-        <label>输入尺寸 <input type="number" id="image-size" value="224" min="32" max="512" data-mutates></label>
-      </div>
-      </div>
-      <button id="btn-evaluate" class="btn primary" data-mutates disabled>开始模型测试</button>
-      <p id="training-profile" class="hint"></p>
-      <div class="status" id="evaluate-status">未评估</div>
-      <div class="progress"><div class="bar" id="evaluate-bar"></div></div>
-    </section>
-
-    <!-- 模块④ 指标显示 -->
-    <section class="card wide">
-      <h2><span class="badge">④</span> 指标显示</h2>
-      <label for="experiment-select">查看实验记录</label>
-      <select id="experiment-select" class="history-select"><option value="">当前数据集最新结果</option></select>
-      <p id="experiment-info" class="hint">暂无实验记录</p>
-      <div class="result-downloads">
-        <a id="download-evaluation-summary" class="btn" hidden>下载评估报告 JSON</a>
-        <a id="download-evaluation-predictions" class="btn" hidden>下载逐图预测 CSV</a>
-      </div>
-      <div class="row">
-        <button id="btn-metrics" class="btn">刷新指标</button>
-        <span class="status inline" id="metrics-status"></span>
-      </div>
-      <div class="metrics-grid">
-        <div class="chart-box">
-          <h3>置乱参数 — 大模型识别率</h3>
-          <svg id="chart" viewBox="0 0 640 360" preserveAspectRatio="xMidYMid meet"></svg>
-        </div>
-        <div class="ranking-box">
-          <h3>与 50% 基线的距离（仅作识别性能参考）</h3>
-          <table id="ranking-table">
-            <thead><tr><th>排名</th><th>迭代次数</th><th>识别率</th><th>距 50%</th></tr></thead>
-            <tbody></tbody>
-          </table>
-        </div>
-      </div>
-      <p class="hint">精确率、召回率和 F1 为两类的宏平均；未记录的历史指标显示为“—”。</p>
-      <div class="table-scroll"><table id="metrics-table">
-        <thead><tr><th>测试输入</th><th>识别率</th><th>精确率</th><th>召回率</th><th>F1</th><th>样本数</th><th>结果解读</th></tr></thead>
-        <tbody></tbody>
-      </table></div>
-      <details id="confusion-details" hidden>
-        <summary>查看混淆矩阵（行：真实类别；列：预测类别）</summary>
-        <div id="confusion-matrices" class="confusion-grid"></div>
-      </details>
-    </section>
-
-  </main>
-
-  <script src="app.js?v=14"></script>
-</body>
-</html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>图像置乱实验平台</title><link rel="stylesheet" href="style.css?v=10"></head>
+<body><div class="app-shell">
+<aside class="sidebar">
+<a class="brand" href="#generation"><span class="logo" data-icon="layers"></span>图像实验室</a>
+<nav class="module-nav" aria-label="功能模块">
+<a href="#generation" data-module="generation"><span data-icon="database"></span>数据集</a>
+<a href="#training" data-module="training"><span data-icon="cpu"></span>模型训练</a>
+<a href="#inference" data-module="inference"><span data-icon="scan"></span>识别与评估</a>
+<a href="#results" data-module="results"><span data-icon="chart"></span>实验结果</a>
+</nav>
+<div class="machine"><span data-icon="monitor"></span><div>本地工作区<small id="hardware">检测设备中</small></div></div>
+</aside>
+<div class="workspace">
+<header class="topbar">
+<h1 id="page-title" tabindex="-1">数据集</h1>
+<span id="connection">正在连接</span>
+</header>
+<main class="grid">
+<div id="task-panel" class="task-panel wide"><div id="task-notice" class="task-notice" role="status" aria-live="polite">正在连接…</div><button id="btn-stop-task" class="btn" disabled>停止</button></div>
+<div id="training-runtime" hidden><div id="runtime-panel" class="runtime-panel"><label for="runtime-device">运行设备</label><select id="runtime-device" data-mutates><option value="auto">自动（优先 GPU）</option><option value="cuda">GPU / CUDA</option><option value="cpu">CPU</option></select><span id="runtime-info" class="hint"></span></div></div>
+<section class="card wide" id="generation">
+<div class="toolbar">
+<div class="filters" id="filters">
+<button data-kind="all" aria-pressed="true">全部</button>
+<button data-kind="original" aria-pressed="false">原图</button>
+<button data-kind="scrambled" aria-pressed="false">置乱</button>
+</div>
+<div class="actions">
+<button class="btn" id="open-import"><span data-icon="upload"></span>导入数据集</button>
+<button class="btn primary" id="open-create"><span data-icon="plus"></span>生成数据集</button>
+</div></div>
+<div class="library">
+<div class="panel catalog">
+<div class="list-header"><h2>数据版本 <span id="dataset-count"></span></h2>
+<label class="search"><span data-icon="search"></span><input type="search" id="dataset-search" placeholder="搜索名称或版本号" aria-label="搜索名称或版本号"></label></div>
+<div class="list-row column-labels"><span>名称</span><span>图片数量</span><span>创建日期</span></div>
+<div id="dataset-rows"></div>
+<p id="no-matches" hidden>没有匹配的数据集</p>
+</div>
+<aside class="panel detail">
+<div class="list-header"><h2>版本详情</h2><span id="version-id"></span></div>
+<select id="dataset-export" aria-label="已选版本" hidden></select>
+<div id="version-body" hidden>
+<h3 id="version-name"></h3>
+<div id="samples"></div>
+<div class="split-heading">数据划分 <strong id="sample-total"></strong></div>
+<div id="split-bar"></div><dl id="split-list"></dl>
+<details id="version-extra"><summary>版本信息</summary><p id="dataset-export-info" class="hint"></p></details>
+<a id="download-dataset" class="btn" hidden><span data-icon="download"></span>下载数据集 ZIP</a>
+</div><p id="choose-row" class="hint">请选择数据版本</p></aside></div>
+<dialog id="import-dialog" aria-labelledby="import-title"><div class="dialog-title"><h2 id="import-title">导入数据集</h2><button class="close" aria-label="关闭" data-icon="close"></button></div>
+<p class="hint">原始 ZIP 应含 Cat / Dog 两类图片。本系统导出的数据包保留划分、图片和算法记录。</p><input id="import-file" type="file" accept=".zip" data-mutates>
+<div class="row"><label>每类上限（留空全量）<input id="max-per-class" type="number" min="3" data-mutates></label><label>验证集占比<input id="validation-ratio" type="number" value="0.15" min="0" max="0.6" step="0.05" data-mutates></label></div><p class="hint">原始数据默认训练 65%、验证 15%、测试 20%；已划分数据包不重新划分。</p><button id="btn-import" class="btn" data-mutates>上传并导入</button><p class="dialog-error" role="alert"></p></dialog>
+<dialog id="create-dialog" aria-labelledby="create-title">
+<div class="dialog-title"><h2 id="create-title">生成数据集</h2><button class="close" aria-label="关闭" data-icon="close"></button></div>
+<label for="source-dataset">原始数据版本</label><select id="source-dataset" data-mutates></select><p id="source-info" class="hint"></p>
+<label for="algo">置乱算法</label><select id="algo" class="history-select" data-mutates></select><p id="algo-description" class="hint"></p><div id="algorithm-parameters" class="parameter-grid"></div>
+<div class="row"><button id="btn-add-parameter" class="btn" data-mutates>添加当前参数组</button><button id="btn-presets" class="btn" data-mutates>载入对照预设</button><button id="btn-clear-parameters" class="btn" data-mutates>清空参数组</button></div>
+<p class="hint">未添加参数组时只生成当前设置；多组参数分别保存为可选数据版本。</p><ol id="parameter-list" class="parameter-list"></ol>
+<div class="row"><button id="btn-preview" class="btn" data-mutates>预览当前参数</button><button id="btn-next-preview" class="btn" data-mutates>换一张预览</button><button id="btn-scramble" class="btn primary" data-mutates>生成并保存数据集</button></div>
+<p id="preview-info" class="hint"></p><div id="preview-images" class="image-pair" hidden><figure><img id="preview-original" alt="原图"><figcaption>原图</figcaption></figure><figure><img id="preview-scrambled" alt="置乱预览"><figcaption>当前参数置乱</figcaption></figure></div><p class="dialog-error" role="alert"></p></dialog></section>
+<section class="card" id="training" hidden><h2>训练数据</h2><p class="hint">按 Ctrl 多选，数据集需含验证集。</p>
+<label for="train-datasets">选择训练数据版本</label><select id="train-datasets" class="history-select" multiple size="6" data-mutates></select><p id="train-data-info" class="hint"></p>
+<h2 class="separator">模型配置</h2><div class="row"><label for="arch">模型结构<select id="arch" data-mutates><option value="resnet18">ResNet-18</option><option value="resnet50">ResNet-50</option><option value="vit_b_16">ViT-B/16</option></select></label><label for="initialization">初始化<select id="initialization" data-mutates><option value="scratch">从零训练</option><option value="imagenet">ImageNet 预训练</option><option value="saved">已有模型微调</option></select></label></div>
+<div id="initial-model-area" hidden><label for="train-initial-model">选择初始化模型</label><select id="train-initial-model" class="history-select" data-mutates></select></div><p class="hint">预训练权重首次使用时可能需要下载；ViT 建议先以较小批大小试跑。</p>
+<div class="parameter-grid"><label>训练轮数<input id="epochs" type="number" min="1" max="200" value="10" data-mutates></label><label>批大小<input id="batch-size" type="number" min="2" max="128" value="16" data-mutates></label><label>学习率<input id="lr" type="number" min="0.000001" step="0.0001" value="0.001" data-mutates></label><label>输入尺寸<input id="image-size" type="number" min="32" max="512" value="224" data-mutates></label>
+<label>优化器<select id="optimizer" data-mutates><option value="adamw">AdamW</option><option value="adam">Adam</option><option value="sgd">SGD</option></select></label><label>权重衰减<input id="weight-decay" type="number" min="0" max="1" step="0.001" value="0.01" data-mutates></label><label>早停耐心值（0 关闭）<input id="early-stopping" type="number" min="0" max="30" value="3" data-mutates></label><label>随机种子<input id="seed" type="number" min="0" max="2147483647" value="42" data-mutates></label></div>
+<label class="checkbox-line"><input id="include-original" type="checkbox" data-mutates> 同时训练对应原图基线</label><p class="hint">置乱图须保持生成时尺寸；独立训练不额外增强。验证集选模型，训练完成后才评估测试集。</p><button id="btn-train" class="btn primary" data-mutates>开始训练并保存模型</button></section>
+<section class="card" id="inference" hidden aria-labelledby="page-title">
+<h2>识别设置</h2><div class="inference-form">
+<div class="inference-field"><label for="inference-mode">方式</label><select id="inference-mode" data-mutates><option value="dataset">批量评估</option><option value="single">单图识别</option><option value="qwen">千问单图识别</option><option value="qwen-batch">千问批量评估</option></select></div>
+<div class="inference-field" id="local-model-options"><label for="saved-model">模型</label><select id="saved-model" data-mutates></select></div>
+<div class="inference-field" id="batch-options"><label for="evaluation-dataset">测试集</label><select id="evaluation-dataset" data-mutates></select></div>
+<div class="inference-field" id="single-options" hidden><label for="predict-file">图片</label><input id="predict-file" type="file" accept="image/png,image/jpeg,image/bmp" data-mutates></div>
+<div class="inference-form" id="qwen-batch-options" hidden>
+<div class="inference-field"><label for="qwen-dataset">测试集</label><select id="qwen-dataset" data-mutates></select></div>
+<div class="inference-field"><label for="qwen-sample-size">范围</label><select id="qwen-sample-size" data-mutates>
+<option value="10">猫狗各 10 张</option><option value="25">猫狗各 25 张</option><option value="50">猫狗各 50 张</option><option value="100">猫狗各 100 张</option><option value="all">全部测试图</option>
+</select></div>
+<p id="qwen-batch-info" class="hint" role="status"></p>
+</div>
+<details id="qwen-connection" hidden>
+<summary id="qwen-key-status" aria-live="polite">接入百炼</summary>
+<form id="qwen-credentials-form" class="row">
+<label for="qwen-api-key">百炼 API Key
+<input id="qwen-api-key" type="password" autocomplete="new-password" spellcheck="false" maxlength="512" data-mutates></label>
+<button id="btn-qwen-connect" class="btn" type="submit" data-mutates disabled>连接</button>
+<button id="btn-qwen-disconnect" class="btn" type="button" data-mutates hidden>移除密钥</button>
+</form>
+<p class="hint">重启服务后需重新输入。</p>
+</details>
+<p id="qwen-options" class="hint" hidden>图片将发送至百炼，可能产生费用。</p>
+<div class="inference-actions">
+<button id="btn-evaluate" class="btn primary" data-mutates>开始评估</button>
+<button id="btn-predict" class="btn primary" data-mutates hidden>开始识别</button>
+<button id="btn-qwen-batch" class="btn primary" data-mutates hidden disabled>开始评估</button>
+<button id="btn-qwen-resume" class="btn" data-mutates hidden>继续上次评估</button>
+<span id="inference-stop"></span>
+</div>
+<div id="inference-status"></div>
+<details id="inference-settings">
+<summary>高级设置</summary>
+<div class="inference-form settings-fields">
+<div id="inference-runtime"></div>
+<div class="inference-field"><label for="input-preparation">输入处理</label><select id="input-preparation" data-mutates><option value="prepared">直接读取</option><option value="original">按模型配置先置乱</option></select></div>
+<div class="inference-field" id="evaluation-batch-field"><label for="evaluation-batch-size">批大小</label><input id="evaluation-batch-size" type="number" min="1" max="128" value="32" data-mutates></div>
+<p id="saved-model-info" class="hint"></p>
+<div class="row model-files"><label for="model-file">模型包<input id="model-file" type="file" accept=".zip" data-mutates></label><button id="btn-import-model" class="btn" data-mutates>导入</button><a id="download-model" class="btn" hidden>下载模型</a></div>
+</div>
+</details>
+</div>
+<div id="prediction-result" hidden aria-live="polite"><p id="prediction-label"></p><img id="prediction-image" alt="识别图片"><table id="prediction-table"></table></div>
+<div id="inference-result" hidden>
+<h2>已保存结果</h2>
+<dl class="inference-metrics"><div><dt>准确率</dt><dd id="inference-accuracy"></dd></div><div><dt>宏平均 F1</dt><dd id="inference-f1"></dd></div></dl>
+<div class="inference-actions"><a id="inference-result-link" class="btn" href="#results">详细结果</a><a id="inference-export" class="btn" hidden>下载结果</a></div>
+<details id="inference-confusion" hidden><summary>混淆矩阵</summary><div id="inference-matrix" class="table-scroll"></div></details>
+</div>
+</section>
+<section class="card wide" id="results" hidden><label for="experiment-select">实验记录</label><select id="experiment-select" class="history-select"></select><p id="experiment-info" class="hint"></p>
+<div class="result-downloads"><button id="btn-metrics" class="btn">刷新结果</button><a id="download-evaluation-summary" class="btn" hidden>下载评估 JSON</a><a id="download-evaluation-predictions" class="btn" hidden>下载逐图预测 CSV</a></div><div id="chart" aria-label="分类准确率对比"></div><div class="table-scroll"><table id="metrics-table"><thead><tr><th>测试条件</th><th>准确率</th><th>宏平均精确率</th><th>宏平均召回率</th><th>宏平均 F1</th><th>样本数</th></tr></thead><tbody></tbody></table></div><div id="confusion-matrices" class="confusion-grid"></div></section>
+</main></div></div><script src="navigation.js?v=4"></script><script src="library.js?v=1"></script><script src="app.js?v=25"></script></body></html>

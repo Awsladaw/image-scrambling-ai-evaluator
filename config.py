@@ -4,6 +4,7 @@
 """
 
 from pathlib import Path
+import os
 
 # ---------------- 路径 ----------------
 ROOT = Path(__file__).resolve().parent
@@ -39,7 +40,7 @@ EPOCHS = 10
 LEARNING_RATE = 1e-3
 OPTIMIZER = "adam"        # adam / sgd
 NUM_WORKERS = 0           # Windows 下 DataLoader 多进程必须为 0
-DEVICE = "cpu"            # 或 "cuda"
+DEVICE = os.environ.get("SCRAMBLE_DEVICE", "auto")  # auto / cpu / cuda / cuda:0
 
 # ---------------- Web 系统 ----------------
 WEB_HOST = "127.0.0.1"

@@ -1,415 +1,332 @@
-/* 当前工作区与后台任务统一同步；刷新页面后从服务端恢复。 */
-const $ = (id) => document.getElementById(id);
-const kindNames = { import: '数据导入', scramble: '图像置乱', evaluate: 'AI 评估', select: '切换数据集' };
-let state = null, submitting = null, refreshing = false, connected = false;
-let fingerprint = null, clientError = '', metricRequest = 0;
-let stopping = false, uploadController = null;
-let savedModels = [], evaluationDatasets = [], shownEvaluationJob = null;
-
-function updateEvaluationOptions(resetModel = false) {
-  const saved = $('evaluation-mode').value === 'saved';
-  $('saved-options').hidden = !saved;
-  $('train-options').hidden = saved;
-  $('btn-evaluate').textContent = saved ? '开始模型测试' : '开始训练并评估';
-  const model = savedModels.find(m => m.id === $('saved-model').value);
-  if (resetModel && model) {
-    if (evaluationDatasets.some(d => d.id === model.dataset_id)) $('evaluation-dataset').value = model.dataset_id;
-    document.querySelectorAll('#evaluation-iterations input').forEach(input => {
-      input.checked = Number(input.value) === (model.trained_iterations || 2);
+const $=id=>document.getElementById(id);
+let state=null,config=null,datasets=[],models=[],experiments=[],parameterSets=[],previewIndex=0;
+let connected=false,submitting=false,uploadController=null,clientError='',lastJob=null,polling=false,metricRequest=0;
+let qwenDatasets=[],qwenDatasetError='',inferenceResultRequest=0;
+let qwenKeyBusy=false,qwenKeyError='';
+const kindNames={import:'数据导入',scramble:'数据集生成',evaluate:'训练 / 识别',import_model:'模型导入',select:'数据切换'};
+async function api(path,options={}){const response=await fetch('/api'+path,options);if(!response.ok){let message;try{const body=await response.json();message=typeof body.detail==='string'?body.detail:JSON.stringify(body.detail);}catch{message=response.statusText;}throw Error(message||response.statusText);}return response.json();}
+function optionList(id,items,preferred=[],multiple=false){const select=$(id),old=preferred.length?preferred:[...select.selectedOptions].map(o=>o.value);select.replaceChildren();for(const [value,text] of items){const o=new Option(text,value);o.selected=old.includes(value);select.add(o);}if(!multiple&&!select.value&&select.options.length)select.selectedIndex=0;}
+function datasetName(d){return `${d.kind==='scrambled'?'置乱':'原图'} · ${d.name} · ${d.id.slice(-8)}`;}
+function testDatasetOptions(items){
+    const labels=items.map(d=>{
+        const name=d.name.split(' / ').at(-1).replace(/Arnold 整数映射 · iterations=(\d+)/,'Arnold $1 次');
+        const total=Object.values(d.counts.test||{}).reduce((sum,n)=>sum+n,0);
+        return `${name} · ${total.toLocaleString('zh-CN')} 张`;
     });
-  }
-  $('saved-model-info').textContent = model ?
-    `${model.arch} · 输入 ${model.image_size}×${model.image_size} · 训练输入：${model.trained_iterations ? `Arnold ${model.trained_iterations} 次` : '原图'} · 原测试成绩 ${model.historical_accuracy == null ? '未记录' : (model.historical_accuracy * 100).toFixed(2) + '%'}（仅对应原实验） · ${model.experiment_id}` :
-    '暂无可用模型，请切换至“重新训练并评估”生成模型。';
-  const scope = $('evaluation-conditions').value;
-  $('saved-input-options').hidden = scope === 'original';
-  const dataset = evaluationDatasets.find(d => d.id === $('evaluation-dataset').value);
-  const ks = [...document.querySelectorAll('#evaluation-iterations input:checked')].map(c => Number(c.value));
-  const tests = (scope !== 'scrambled' ? 1 : 0) + (scope !== 'original' ? ks.length : 0);
-  const source = $('evaluation-input').value === 'saved' ? '读取已保存的置乱图，包含保存图片时的编码影响。' :
-    '原图按模型尺寸处理后临时置乱，不经过 JPEG 再压缩，不生成图片文件。';
-  $('evaluation-preview').textContent = model && dataset ?
-    `本次使用 ${dataset.name} 的 ${Object.values(dataset.counts.test).reduce((a, b) => a + b, 0)} 张测试图，评估 ${tests} 组输入。${scope === 'original' ? '' : source}模型权重保持不变，结果独立保存。` : '请选择模型和测试数据集。';
+    return items.map((d,i)=>[d.id,labels.indexOf(labels[i])===labels.lastIndexOf(labels[i])
+        ?labels[i]:`${labels[i]} · ${d.id.slice(-8)}`]);
+}
+function inferenceModelName(model){
+    const name=model.name.replace(/^本机批次 · /,'').replace(/ResNet(18|50)/,'ResNet-$1');
+    if(!model.name.startsWith('本机批次 · '))return name;
+    const transform=model.trained_transform;
+    const condition=transform?.algorithm==='arnold'
+        ?`Arnold ${transform.parameters.iterations} 次`
+        :({logistic:'Logistic',lorenz:'Lorenz',cellular:'元胞自动机'}[transform?.algorithm]||'原图');
+    return `${name.split(' · ')[0]} · ${condition} · ${name.split(' · ').at(-1)}`;
+}
+function chosen(id){return datasets.find(d=>d.id===$(id).value);}
+function selectedTrain(){return [...$('train-datasets').selectedOptions].map(o=>o.value);}
+function number(id){return Number($(id).value);}
+function device(){return $('runtime-device').value;}
+function counts(d){return Object.entries(d?.counts||{}).map(([k,v])=>`${{train:'训练',val:'验证',test:'测试'}[k]||k} ${Object.values(v).reduce((a,b)=>a+b,0)} 张`).join(' / ');}
+function recipeText(recipe){return recipe?`${config?.algorithm_schemas[recipe.algorithm]?.name||recipe.algorithm} · ${JSON.stringify(recipe.parameters)}`:'原图';}
+function lockControls(){const busy=!connected||submitting||state?.busy;document.querySelectorAll('[data-mutates]').forEach(el=>el.disabled=busy);
+$('btn-scramble').disabled=busy||!$('source-dataset').value;$('btn-preview').disabled=$('btn-scramble').disabled;$('btn-next-preview').disabled=$('btn-preview').disabled;
+$('btn-train').disabled=busy||!selectedTrain().length;$('btn-evaluate').disabled=busy||!$('saved-model').value||!$('evaluation-dataset').value;
+const qwen=$('inference-mode').value==='qwen';
+$('btn-predict').disabled=busy||!$('predict-file').files.length||(qwen?!config?.qwen_vision?.configured:!$('saved-model').value);
+$('btn-qwen-batch').disabled=busy||!config?.qwen_vision?.configured||!$('qwen-dataset').value;
+$('btn-qwen-resume').disabled=$('btn-qwen-batch').disabled;
+$('qwen-api-key').disabled=busy||qwenKeyBusy;
+$('btn-qwen-connect').disabled=busy||qwenKeyBusy||!$('qwen-api-key').value.trim();
+$('btn-qwen-disconnect').disabled=busy||qwenKeyBusy;
+$('btn-stop-task').disabled=!connected||state?.active_job?.status==='stopping'||!(state?.active_job?.can_stop||uploadController);}
+function showState(){lockControls();if(!state){$('connection').textContent='连接中断';$('task-notice').textContent=clientError;return;}const runtime=state.runtime;
+$('connection').textContent = connected ? (state.busy ? '任务运行中' : '服务在线') : '连接中断';
+$('connection').classList.toggle('offline', !connected);
+$('hardware').textContent = runtime?.cuda_available ? runtime.gpu_names.join(' / ').replace('NVIDIA GeForce ', '') : 'CPU';
+$('runtime-info').textContent=device()==='cpu'?'使用 CPU':runtime?.cuda_available?`可用 GPU：${runtime.gpu_names.join(' / ')}`:'CUDA 未启用，自动模式使用 CPU；可用 start_gpu.cmd 启动 GPU 环境';
+const job=state.active_job||state.latest_job;let text='就绪';
+if(clientError)text=clientError;else if(state.active_job)text=`${kindNames[job.kind]||job.kind} · ${job.progress.toFixed(1)}% · ${job.message}`;else if(job?.status==='error')text='上次任务失败：'+job.error;
+else if(job?.status==='cancelled')text=job.cleanup_complete?'已停止，本次任务新输出已清理。':`已停止：${job.message}`;else if(job?.status==='done')text=job.message||'上次任务已完成';if(submitting&&!state.active_job)text='正在提交 / 上传…';
+const notice=$('task-notice');
+notice.textContent=text;
+const dialog = document.querySelector('dialog[open]');
+if (dialog) dialog.querySelector('.dialog-error').textContent = clientError;
+$('btn-stop-task').hidden = !state.active_job && !uploadController;
+
+notice.classList.toggle('error',Boolean(clientError||job?.status==='error'));
+notice.classList.toggle('quiet',!clientError&&!state.active_job&&!submitting&&(!job||job.status==='done'));
+$('btn-stop-task').textContent=job?.status==='stopping'?'正在停止…':'停止';}
+function datasetDetails(){const source=chosen('source-dataset'),d=chosen('dataset-export');$('source-info').textContent=source?`${counts(source)} · ${source.image_size||224}×${source.image_size||224}`:'请先导入原始数据';$('dataset-export-info').textContent=d?`${counts(d)} · ${recipeText(d.transform)}`:'';
+$('download-dataset').hidden=!d;if(d)$('download-dataset').href='/api/datasets/'+encodeURIComponent(d.id)+'/download';const selected=datasets.filter(d=>selectedTrain().includes(d.id));$('train-data-info').textContent=selected.map(d=>`${d.name}：${counts(d)}${!d.counts.val?'（缺少验证集，不能正式训练）':''}`).join('；');
+lockControls();}
+function modelDetails(){const m=models.find(m=>m.id===$('saved-model').value);$('saved-model-info').textContent=m?`${m.arch} · 输入 ${m.image_size}×${m.image_size} · 训练输入：${m.trained_transform?recipeText(m.trained_transform):m.trained_iterations?'Arnold '+m.trained_iterations+' 次':'原图'} · ${m.dataset_id?'来源：'+m.dataset_name:'外部模型，训练样本重合检查可能不完整'}`:'';$('download-model').hidden=!m;if(m)$('download-model').href='/api/models/'+encodeURIComponent(m.id)+'/download';lockControls();}
+function algorithmFields(){const schema=config.algorithm_schemas[$('algo').value];$('algo-description').textContent=schema.description;$('algorithm-parameters').replaceChildren();for(const [key,spec] of Object.entries(schema.fields)){const label=document.createElement('label');label.textContent=spec.label;const input=document.createElement('input');input.id='param-'+key;input.type='number';input.value=spec.default;input.min=spec.min;input.max=spec.max;input.step=spec.step;input.dataset.mutates='';label.append(input);$('algorithm-parameters').append(label);}parameterSets=[];renderParameters();$('preview-images').hidden=true;lockControls();}
+function currentParameters(){const result={};for(const [key,spec] of Object.entries(config.algorithm_schemas[$('algo').value].fields)){const value=Number($('param-'+key).value);if(!Number.isFinite(value)||value<spec.min||value>spec.max||spec.integer&&!Number.isInteger(value))throw Error('请检查算法参数：'+spec.label);result[key]=value;}return result;}
+function renderParameters(){$('parameter-list').replaceChildren();parameterSets.forEach((p,i)=>{const li=document.createElement('li');li.textContent=Object.entries(p).map(([k,v])=>`${k}=${v}`).join('，')+' ';const button=document.createElement('button');button.className='btn compact';button.dataset.mutates='';button.textContent='移除';button.onclick=()=>{parameterSets.splice(i,1);renderParameters();lockControls();};li.append(button);$('parameter-list').append(li);});lockControls();}
+async function preview(){try{clientError='';const result=await api('/scramble/preview',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({source_dataset_id:$('source-dataset').value,algorithm:$('algo').value,parameters:currentParameters(),sample_index:previewIndex})});$('preview-original').src=result.original;$('preview-scrambled').src=result.scrambled;$('preview-images').hidden=false;$('preview-info').textContent=`${result.file} · ${result.label} ${result.transform.warnings.join('；')}`;showState();}catch(e){error(e);}}
+async function refreshLists(prefer={}){const previousEvaluation=$('evaluation-dataset').value;const [catalog,list,history]=await Promise.all([api('/datasets'),api('/models'),api('/experiments')]);datasets=catalog.datasets.filter(d=>d.status==='ready');models=list.models;experiments=history.experiments;
+optionList('source-dataset',datasets.filter(d=>d.kind!=='scrambled').map(d=>[d.id,datasetName(d)]),!$('source-dataset').value&&catalog.active_dataset?[catalog.active_dataset]:[]);optionList('dataset-export',datasets.map(d=>[d.id,datasetName(d)]),prefer.dataset ? [prefer.dataset] : [$('dataset-export').value || $('source-dataset').value]);
+optionList('train-datasets',datasets.map(d=>[d.id,datasetName(d)]),prefer.train||[],true);if(!selectedTrain().length&&datasets.length)$('train-datasets').value=(datasets.find(d=>d.counts.val)||datasets[0]).id;
+optionList('evaluation-dataset',testDatasetOptions(datasets),prefer.dataset?[prefer.dataset]:[]);optionList('saved-model',models.map(m=>[m.id,inferenceModelName(m)]),prefer.model?[prefer.model]:[]);optionList('train-initial-model',models.map(m=>[m.id,m.name]));if(!previousEvaluation&&!prefer.dataset){const initial=models.find(m=>m.id===$('saved-model').value);if(datasets.some(d=>d.id===initial?.dataset_id))$('evaluation-dataset').value=initial.dataset_id;}
+optionList('experiment-select',experiments.map(e=>[e.id,`${{done:'已完成',cancelled:'已停止',error:'失败',running:'运行中'}[e.status]||e.status} · ${e.parameters.arch||'旧版'} · ${e.dataset_name} · ${e.id.slice(-8)}`]),prefer.experiment?[prefer.experiment]:[]);
+if (prefer.dataset) {
+    $('dataset-search').value = '';
+    for (const button of $('filters').children) button.setAttribute('aria-pressed', button.dataset.kind === 'all');
+}
+renderLibrary();
+modelDetails();if($('inference-mode').value==='qwen-batch')await refreshQwenDatasets();else await refreshInferenceResult();}
+function showPrediction(result){
+    const qwen=result.provider==='qwen';
+    const panel=$('prediction-result'), mode=qwen?'qwen':'single';
+    const label={cat:'猫',dog:'狗',unknown:'无法判断'}[result.prediction]||result.prediction;
+    const details=qwen
+        ? '千问视觉 · '+result.model_name
+        : result.device_name+' · '+(result.transform_applied?'已按模型配置置乱一次':'直接读取输入');
+    panel.dataset.mode=mode;
+    panel.hidden=$('inference-mode').value!==mode;
+    $('prediction-label').textContent=`预测：${label} · ${details}`;
+    $('prediction-image').src=result.processed_image;
+    const table=$('prediction-table');
+    table.replaceChildren();
+    table.hidden=qwen;
+    for(const [name,p] of Object.entries(result.probabilities||{})){
+        const row=document.createElement('tr');
+        for(const value of [name,percent(p)])row.append(tableCell(value));
+        table.append(row);
+    }
+}
+async function refreshState(){if(polling)return;polling=true;try{state=await api('/status');if(!connected)clientError='';connected=true;const settings=state.qwen_vision;if(config&&settings&&!qwenKeyBusy){const previous=config.qwen_vision;if(!previous||Object.keys(settings).some(name=>settings[name]!==previous[name])){config.qwen_vision=settings;renderQwenConnection();qwenBatchDetails();}}const job=state.latest_job;const newTerminal=job&&['done','cancelled','error'].includes(job.status)&&job.id!==lastJob;if(newTerminal){lastJob=job.id;const result=job.result||{},prefer={};if(job.status==='done'){if(result.datasets?.length){prefer.dataset=result.datasets[0].id;prefer.train=[prefer.dataset];}if(result.experiment_id)prefer.experiment=result.experiment_id;if(result.model_id)prefer.model=result.model_id;if(result.model_count){const row=result.summary.at(-1);prefer.dataset=row.dataset_id;prefer.model='bundle:trained_classifier:'+row.experiment_id;}if(result.probabilities||result.provider==='qwen')showPrediction(result);}await refreshLists(prefer);await refreshMetrics();}}catch(e){connected=false;clientError='连接服务失败：'+e.message;}finally{polling=false;showState();}}
+async function submit(path,options){if(submitting||state?.busy)return;submitting=true;clientError='';lockControls();try{await api(path,options);document.querySelector('dialog[open]')?.close();}catch(e){if(e.name!=='AbortError')clientError=e.message;}finally{submitting=false;uploadController=null;await refreshState();showState();}}
+function post(path,body){return submit(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});}
+function error(e){clientError=e.message;showState();}
+function upload(path,file){if(!file){error(Error('请先选择文件'));return;}uploadController=new AbortController();return submit(path,{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:file,signal:uploadController.signal});}
+$('btn-import').onclick=()=>{const query=new URLSearchParams({filename:$('import-file').files[0]?.name||'dataset.zip',validation_ratio:$('validation-ratio').value});if($('max-per-class').value)query.set('max_per_class',$('max-per-class').value);upload('/dataset/upload?'+query,$('import-file').files[0]);};
+$('btn-import-model').onclick=()=>upload('/models/import?filename='+encodeURIComponent($('model-file').files[0]?.name||'model.zip'),$('model-file').files[0]);
+$('btn-stop-task').onclick=async()=>{const seen=state?.active_job?.id,controller=uploadController;try{await refreshState();const active=state?.active_job;if(active&&(!seen||seen===active.id)&&active.can_stop)await api('/jobs/'+active.id+'/stop',{method:'POST'});controller?.abort();await refreshState();}catch(e){error(e);}};
+$('algo').onchange=algorithmFields;$('btn-preview').onclick=preview;$('btn-next-preview').onclick=()=>{previewIndex++;preview();};
+$('btn-add-parameter').onclick=()=>{try{if(parameterSets.length>=24)throw Error('最多添加 24 组参数');const p=currentParameters();if(!parameterSets.some(v=>JSON.stringify(v)===JSON.stringify(p)))parameterSets.push(p);renderParameters();}catch(e){error(e);}};
+$('btn-presets').onclick=()=>{parameterSets=structuredClone(config.algorithm_schemas[$('algo').value].presets);renderParameters();};$('btn-clear-parameters').onclick=()=>{parameterSets=[];renderParameters();};
+$('btn-scramble').onclick=()=>{try{post('/scramble',{source_dataset_id:$('source-dataset').value,algorithm:$('algo').value,parameter_sets:parameterSets.length?parameterSets:[currentParameters()]});}catch(e){error(e);}};
+$('btn-train').onclick=()=>post('/train',{dataset_ids:selectedTrain(),arch:$('arch').value,epochs:number('epochs'),batch_size:number('batch-size'),lr:number('lr'),image_size:number('image-size'),optimizer:$('optimizer').value,weight_decay:number('weight-decay'),early_stopping:number('early-stopping'),seed:number('seed'),device:device(),pretrained:$('initialization').value==='imagenet',initial_model_id:$('initialization').value==='saved'?$('train-initial-model').value:null,include_original:$('include-original').checked});
+$('initialization').onchange=()=>{$('initial-model-area').hidden=$('initialization').value!=='saved';if($('initialization').value==='saved')$('train-initial-model').onchange();};$('train-initial-model').onchange=()=>{const m=models.find(m=>m.id===$('train-initial-model').value);if(m){$('arch').value=m.arch;$('image-size').value=m.image_size;}};
+$('train-datasets').onchange=()=>{const chosen=datasets.filter(d=>selectedTrain().includes(d.id));if(chosen.length===1)$('image-size').value=chosen[0].image_size||224;datasetDetails();};for(const id of ['source-dataset','dataset-export'])$(id).onchange=datasetDetails;
+$('evaluation-dataset').onchange=refreshInferenceResult;
+$('input-preparation').onchange=refreshInferenceResult;
+$('saved-model').onchange=()=>{modelDetails();refreshInferenceResult();};
+$('runtime-device').onchange=showState;
+function updateInferenceMode(){
+    const mode=$('inference-mode').value, qwen=mode==='qwen', qwenBatch=mode==='qwen-batch';
+    $('local-model-options').hidden=qwen||qwenBatch;
+    $('qwen-connection').hidden=!qwen&&!qwenBatch;
+    if((qwen||qwenBatch)&&!config?.qwen_vision?.configured)$('qwen-connection').open=true;
+    $('batch-options').hidden=mode!=='dataset';
+    $('single-options').hidden=mode!=='single'&&!qwen;
+    $('qwen-options').hidden=!qwen;
+    $('qwen-batch-options').hidden=!qwenBatch;
+    $('inference-settings').hidden=qwen||qwenBatch;
+    $('evaluation-batch-field').hidden=mode!=='dataset';
+    $('btn-evaluate').hidden=mode!=='dataset';
+    $('btn-predict').hidden=mode!=='single'&&!qwen;
+    $('btn-qwen-batch').hidden=!qwenBatch;
+    if(!qwenBatch)$('btn-qwen-resume').hidden=true;
+    renderQwenConnection();
+    $('prediction-result').hidden=$('prediction-result').dataset.mode!==mode;
+    lockControls();
+    refreshInferenceResult();
+    if(qwenBatch)refreshQwenDatasets();
 }
 
-async function api(path, options) {
-  const res = await fetch('/api' + path, { cache: 'no-store', ...options });
-  if (!res.ok) {
-    let msg = res.statusText;
-    try {
-      const detail = (await res.json()).detail;
-      msg = typeof detail === 'string' ? detail : '参数不符合要求，请检查输入';
-    } catch (_) {}
-    throw new Error(msg);
-  }
-  return res.json();
-}
-function setStatus(id, text, ok = true) {
-  $(id).textContent = text;
-  $(id).className = 'status ' + (ok ? 'ok' : 'err');
-}
-function setBar(id, percent) {
-  $(id).style.width = Math.max(0, Math.min(100, percent)) + '%';
-}
-function lockControls() {
-  const busy = Boolean(submitting || state?.busy || !connected);
-  document.querySelectorAll('[data-mutates]').forEach(el => { el.disabled = busy; });
-  $('btn-scramble').disabled = busy || !state?.imported;
-  const saved = $('evaluation-mode').value === 'saved';
-  $('btn-evaluate').disabled = busy || (saved ? !$('saved-model').value || !$('evaluation-dataset').value : !state?.imported);
-  $('btn-select-dataset').disabled = busy || !$('dataset-select').value ||
-    $('dataset-select').value === state?.dataset?.id;
-  const active = state?.active_job;
-  const waiting = stopping || active?.status === 'stopping';
-  $('btn-stop-task').disabled = !connected || waiting ||
-    !(active?.can_stop || (!active && submitting === 'import' && uploadController));
-  $('btn-stop-task').textContent = waiting ? '正在停止…' : '停止当前任务';
-}
-function displayState() {
-  lockControls();
-  if (!state) return;
-  const active = state.active_job;
-  $('training-profile').textContent = active?.params?.training_mode === 'saved_model_evaluation' ?
-    '正在使用已保存模型测试，模型参数不更新；停止后会清理本次新生成的评估结果。' :
-    active?.params?.training_mode === 'transfer_linear_probe' ?
-    '正在使用预训练特征自动调参；普通训练的轮数和学习率不参与本次训练。' :
-    active?.params?.training_mode === 'frozen_model_scramble' ?
-    '正在加载已保存的原图模型直接识别同一测试集的置乱图像，不重新训练。' :
-    active?.params?.training_mode === 'adaptive_scramble_finetune' ?
-    (active.params.augmentation ? '训练原图先增强、再置乱；验证和测试保持固定。' : '') +
-    '正在用 Arnold 置乱图片微调全部网络层，按验证集表现选择模型，测试集在训练结束后评估。' : '';
-  const pendingKind = active?.kind || submitting;
-  if (active?.kind === 'evaluate' && active.params.training_mode !== 'saved_model_evaluation') {
-    for (const [field, key] of [['arch', 'arch'], ['epochs', 'epochs'], ['batch-size', 'batch_size'], ['lr', 'lr'], ['image-size', 'image_size']]) {
-      if (active.params[key] != null) $(field).value = active.params[key];
-    }
-  }
-  const changing = ['import', 'scramble'].includes(pendingKind);
-  setStatus('import-status', state.imported && pendingKind !== 'import' ? '已导入 ✓' : '未导入', Boolean(state.imported));
-  setStatus('scramble-status', !changing && state.scrambled.length ? `已置乱：${state.scrambled.join(', ')} 次` : '未置乱', !changing && state.scrambled.length > 0);
-  setStatus('evaluate-status', !changing && state.evaluated.length ? `已评估：${state.evaluated.length} 项` : '未评估', !changing && state.evaluated.length > 0);
-  setBar('import-bar', state.imported && pendingKind !== 'import' ? 100 : 0);
-  setBar('scramble-bar', !changing && state.scrambled.length ? 100 : 0);
-  setBar('evaluate-bar', !changing && state.evaluated.length ? 100 : 0);
-  const job = active || state.latest_job;
-  if (!active && job?.status === 'done' && job.params.training_mode === 'saved_model_evaluation') {
-    setStatus('evaluate-status', `上次模型测试已完成：${job.result?.summary?.length || 0} 组`);
-    setBar('evaluate-bar', 100);
-  }
-  const prefix = {import: 'import', scramble: 'scramble', evaluate: 'evaluate'}[job?.kind];
-  if (prefix && (active || ['error', 'cancelled'].includes(job.status))) {
-    setStatus(prefix + '-status', job.status === 'error' ? job.error : job.message, job.status !== 'error');
-    setBar(prefix + '-bar', job.progress);
-  }
-  if (submitting && !active) {
-    const id = { import: 'import', scramble: 'scramble', evaluate: 'evaluate' }[submitting];
-    if (id) setStatus(id + '-status', submitting === 'import' ? '正在上传数据集…' : '正在提交任务…');
-  }
-  const notice = $('task-notice');
-  notice.className = 'task-notice wide';
-  if (clientError) {
-    notice.textContent = clientError; notice.classList.add('error');
-  } else if (active?.status === 'stopping') {
-    notice.textContent = `${active.message} · ${active.progress.toFixed(1)}%。本次任务生成的文件将自动清理，清理完成后可以继续操作。`;
-  } else if (active) {
-    notice.textContent = `${kindNames[active.kind] || active.kind}进行中 · ${active.progress.toFixed(1)}% · ${active.message}。完成后可执行下一步，刷新页面可恢复进度。`;
-  } else if (submitting) {
-    notice.textContent = '正在提交任务，请稍候…';
-  } else if (job?.status === 'error') {
-    notice.textContent = `${kindNames[job.kind] || job.kind}失败：${job.error}`; notice.classList.add('error');
-  } else if (job?.status === 'cancelled') {
-    const cleanup = job.cleanup_complete === true ? '本次任务生成的文件已自动清理，之前完成的数据和模型保留。' :
-      job.cleanup_complete === false ? '部分文件清理失败：' + job.cleanup_errors.join('；') : '该历史任务停止时保留了文件。';
-    notice.textContent = `${kindNames[job.kind] || job.kind}已停止 · ${job.progress.toFixed(1)}%。${cleanup}可以继续操作。`;
-    if (job.cleanup_complete === false) notice.classList.add('error');
-  } else {
-    notice.textContent = state.dataset ? '当前无运行任务。数据集和实验均按版本保存，可在下方切换查看。' : '请先导入数据集，历史实验会自动保留。';
-  }
-  const d = state.dataset;
-  if (d) {
-    const n = d.counts;
-    const validation = n.val ? ` / 验证 ${n.val.cat + n.val.dog} 张` : '';
-    $('dataset-info').textContent = `${d.name} · 训练 ${n.train.cat + n.train.dog} 张${validation} / 测试 ${n.test.cat + n.test.dog} 张 · 版本 ${d.id}`;
-  } else $('dataset-info').textContent = '暂无数据集';
-}
-async function refreshHistory() {
-  const [catalog, history, models] = await Promise.all([api('/datasets'), api('/experiments'), api('/models')]);
-  const modelSelect = $('saved-model'), previousModel = modelSelect.value;
-  savedModels = models.models;
-  modelSelect.replaceChildren();
-  for (const m of savedModels) modelSelect.add(new Option(`${m.name} · ${m.experiment_id}`, m.id));
-  if (!savedModels.length) modelSelect.add(new Option('暂无可用模型', ''));
-  if (savedModels.some(m => m.id === previousModel)) modelSelect.value = previousModel;
-  const target = $('evaluation-dataset'), previousDataset = target.value;
-  evaluationDatasets = catalog.datasets.filter(d => d.status === 'ready');
-  target.replaceChildren();
-  for (const d of evaluationDatasets) target.add(new Option(`${d.name} · ${Object.values(d.counts.test).reduce((a, b) => a + b, 0)} 张测试图 · ${d.id}`, d.id));
-  if (!evaluationDatasets.length) target.add(new Option('暂无测试数据集', ''));
-  if (evaluationDatasets.some(d => d.id === previousDataset)) target.value = previousDataset;
-  updateEvaluationOptions(!previousModel || !savedModels.some(m => m.id === previousModel));
-  const ds = $('dataset-select');
-  ds.replaceChildren();
-  for (const d of catalog.datasets) {
-    const count = Object.values(d.counts).flatMap(Object.values).reduce((a,b) => a+b, 0);
-    ds.add(new Option(`${d.name} · ${count} 张 · ${d.id}`, d.id));
-  }
-  if (!catalog.datasets.length) ds.add(new Option('暂无数据集', ''));
-  ds.value = catalog.active_dataset || '';
-  const exp = $('experiment-select'), selected = exp.value;
-  exp.replaceChildren(new Option('当前数据集最新结果', ''));
-  const names = {done: '已完成', error: '失败／中断', cancelled: '已停止', running: '运行中'};
-  for (const e of history.experiments) {
-    exp.add(new Option(`${new Date(e.created_at * 1000).toLocaleString()} · ${e.dataset_name} · ${e.parameters.arch || '旧版'}${e.parameters.pretrained ? ' 预训练' : ''} · ${names[e.status] || e.status} · ${e.id}`, e.id));
-  }
-  if (history.experiments.some(e => e.id === selected)) exp.value = selected;
-  lockControls();
-}
-async function refreshMetrics() {
-  const request = ++metricRequest, selected = $('experiment-select').value;
-  try {
-    const data = await api('/metrics' + (selected ? '?experiment_id=' + encodeURIComponent(selected) : ''));
-    if (request !== metricRequest) return;
-    renderChart(data.rows); renderTable(data.rows); renderRanking(data.ranking);
-    setStatus('metrics-status', data.rows.length ? `共 ${data.rows.length} 项结果` : '暂无结果', data.rows.length > 0);
-    const e = data.experiment;
-    const parameters = e?.parameters;
-    const settings = parameters?.training_mode === 'saved_model_evaluation' ?
-      ` · ${parameters.model_name} / 仅测试，不更新权重 / test 集 / ${parameters.conditions === 'original' ? '原图输入' : parameters.input_source === 'saved' ? '读取保存的置乱图' : '临时无损置乱'}${parameters.data_audit?.warnings?.length ? ' / ' + parameters.data_audit.warnings.join('；') : ''}` :
-      parameters?.training_mode === 'adaptive_scramble_finetune' ?
-      ` · ${parameters.arch} 全部层微调 / Arnold ${parameters.iterations.join(', ')} 次 / ${parameters.augmentation === 'pre_scramble_light_v1' ? '训练原图先增强后置乱 / ' : ''}${e.best_epoch ? `最佳验证 ${(e.best_validation_accuracy * 100).toFixed(2)}%（第 ${e.best_epoch} 轮）` : '等待首轮验证'} / 训练 ${e.completed_epochs || 0} 轮 / 测试结果为适应后的识别率` : parameters?.training_mode === 'frozen_model_scramble' ?
-      ` · 已保存 ${parameters.arch} 固定模型 / 同一测试集直接识别 / 无重新训练 / 输入 ${parameters.image_size}×${parameters.image_size}` : parameters?.training_mode === 'transfer_linear_probe' ?
-      ` · ${parameters.arch} 预训练特征 / 分类器自动调参 / 输入 224×224 / 独立测试` :
-      parameters?.arch ? ` · ${parameters.arch} / ${parameters.epochs} 轮 / 批大小 ${parameters.batch_size} / 学习率 ${parameters.lr} / 输入 ${parameters.image_size || 224}×${parameters.image_size || 224}${parameters.selection_split === 'val' ? ' / 验证集选模型，测试集独立评估' : ''}` : '';
-    $('experiment-info').textContent = e ? `数据集：${e.dataset_name} · 实验：${e.id}${settings} · ${e.status === 'done' ? '已完成' : e.status === 'cancelled' ? '已停止，以下为已保存的部分结果' : e.status === 'error' ? '失败／中断，以下可能为部分结果' : '进行中，以下为部分结果'}` : '当前数据集尚无已完成实验，可选择历史实验查看。';
-    for (const [id, kind] of [['download-evaluation-summary', 'summary'], ['download-evaluation-predictions', 'predictions']]) {
-      const link = $(id);
-      link.hidden = !(e?.status === 'done' && parameters?.training_mode === 'saved_model_evaluation');
-      if (!link.hidden) link.href = '/api/evaluations/' + encodeURIComponent(e.id) + '/download/' + kind;
-      else link.removeAttribute('href');
-    }
-  } catch (e) { setStatus('metrics-status', '读取失败：' + e.message, false); }
-}
-async function refreshState() {
-  while (refreshing) await new Promise(resolve => setTimeout(resolve, 40));
-  refreshing = true;
-  try {
-    state = await api('/status'); connected = true; displayState();
-    const key = JSON.stringify([state.dataset?.id, state.dataset?.scramble_id, state.dataset?.active_experiment,
-      state.active_job?.id, state.active_job?.status, state.latest_job?.id, state.latest_job?.status]);
-    if (key !== fingerprint) {
-      await refreshHistory();
-      const completed = state.latest_job;
-      if (completed?.status === 'done' && completed.params.training_mode === 'saved_model_evaluation' &&
-          completed.id !== shownEvaluationJob && completed.result?.experiment_id) {
-        $('experiment-select').value = completed.result.experiment_id;
-        shownEvaluationJob = completed.id;
-      }
-      await refreshMetrics(); fingerprint = key;
-    }
-  } catch (e) {
-    connected = false; lockControls();
-    $('task-notice').textContent = '连接中断，正在重试；后台任务可能仍在执行，请勿重复提交。';
-    $('task-notice').className = 'task-notice wide error';
-  } finally { refreshing = false; }
-}
-async function submitAction(kind, path, options) {
-  if (submitting || state?.busy || !connected) return;
-  submitting = kind; clientError = ''; displayState();
-  if (['import', 'scramble'].includes(kind) && !$('experiment-select').value) {
-    ++metricRequest; renderChart([]); renderTable([]); renderRanking([]);
-    setStatus('metrics-status', '等待当前任务完成');
-  }
-  try { await api(path, options); }
-  catch (e) { if (e.name !== 'AbortError') clientError = e.message; }
-  finally {
-    if (kind === 'import') uploadController = null;
-    submitting = null; fingerprint = null; await refreshState(); displayState();
-  }
-}
-$('btn-import').addEventListener('click', () => {
-  const file = $('import-file').files[0], value = $('max-per-class').value;
-  if (!file) { setStatus('import-status', '请先选择 ZIP 文件', false); return; }
-  if (value && (!Number.isInteger(Number(value)) || Number(value) < 3)) {
-    setStatus('import-status', '每类至少选择 3 张图片，或留空使用全量', false); return;
-  }
-  if (submitting || state?.busy || !connected) return;
-  const query = new URLSearchParams({filename: file.name});
-  if (value) query.set('max_per_class', value);
-  uploadController = new AbortController();
-  submitAction('import', '/dataset/upload?' + query, {
-    method: 'POST', headers: {'Content-Type': 'application/zip'},
-    body: file, signal: uploadController.signal
-  });
-});
-$('btn-stop-task').addEventListener('click', async () => {
-  if (stopping) return;
-  stopping = true; clientError = ''; lockControls();
-  const upload = uploadController;
-  const jobId = state?.active_job?.id;
-  try {
-    await refreshState();
-    const active = state?.active_job;
-    if ((!jobId || active?.id === jobId) && (active?.can_stop || active?.status === 'stopping')) {
-      await api('/jobs/' + encodeURIComponent(active.id) + '/stop', {method: 'POST'});
-    }
-    upload?.abort();
-  } catch (e) {
-    await refreshState();
-    if (state?.active_job) clientError = '停止失败：' + e.message;
-  } finally {
-    stopping = false; fingerprint = null;
-    await refreshState(); displayState();
-  }
-});
-function post(kind, path, body) {
-  return submitAction(kind, path, {method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body)});
-}
-$('btn-scramble').addEventListener('click', () => {
-  const iterations = [...document.querySelectorAll('#iterations input:checked')].map(c => Number(c.value));
-  if (!iterations.length) { setStatus('scramble-status', '请至少勾选一个迭代次数', false); return; }
-  post('scramble', '/scramble', {algorithm: $('algo').value, iterations});
-});
-$('btn-evaluate').addEventListener('click', () => {
-  if ($('evaluation-mode').value === 'saved') {
-    const iterations = [...document.querySelectorAll('#evaluation-iterations input:checked')].map(c => Number(c.value));
-    const conditions = $('evaluation-conditions').value, batch_size = Number($('evaluation-batch-size').value);
-    if (!$('saved-model').value || !$('evaluation-dataset').value ||
-        (conditions !== 'original' && !iterations.length) || !Number.isInteger(batch_size) || batch_size < 1 || batch_size > 128) {
-      setStatus('evaluate-status', '请选择模型、测试数据集、置乱次数及有效批大小（1–128）', false); return;
-    }
-    $('experiment-select').value = '';
-    post('evaluate', '/evaluate/saved', {model_id: $('saved-model').value,
-      dataset_id: $('evaluation-dataset').value, conditions, iterations: conditions === 'original' ? [] : iterations,
-      input_source: $('evaluation-input').value, batch_size});
-    return;
-  }
-  const epochs = Number($('epochs').value), batch_size = Number($('batch-size').value), lr = Number($('lr').value), image_size = Number($('image-size').value);
-  if (!Number.isInteger(epochs) || epochs < 1 || !Number.isInteger(batch_size) || batch_size < 1 || !Number.isFinite(lr) || lr <= 0 || !Number.isInteger(image_size) || image_size < 32 || image_size > 512) {
-    setStatus('evaluate-status', '请检查轮数、批大小、学习率及输入尺寸（32–512）', false); return;
-  }
-  post('evaluate', '/evaluate', {arch: $('arch').value, epochs, batch_size, lr, image_size, optimizer:'adam'});
-});
-$('evaluation-mode').addEventListener('change', () => { updateEvaluationOptions(); lockControls(); });
-$('saved-model').addEventListener('change', () => { updateEvaluationOptions(true); lockControls(); });
-for (const id of ['evaluation-dataset', 'evaluation-conditions', 'evaluation-input', 'evaluation-iterations']) {
-  $(id).addEventListener('change', () => { updateEvaluationOptions(); lockControls(); });
-}
-$('dataset-select').addEventListener('change', lockControls);
-$('btn-select-dataset').addEventListener('click', () => {
-  $('experiment-select').value = '';
-  post('select', '/datasets/select', {dataset_id: $('dataset-select').value});
-});
-$('experiment-select').addEventListener('change', refreshMetrics);
-$('btn-metrics').addEventListener('click', async () => { await refreshHistory(); await refreshMetrics(); });
-async function init() {
-  lockControls();
-  try {
-    const cfg = await api('/config');
-    for (const k of cfg.iterations) {
-      const label = document.createElement('label'); label.className = 'chip';
-      label.innerHTML = `<input type="checkbox" value="${k}" data-mutates checked> ${k} 次`;
-      $('iterations').appendChild(label);
-      const evaluation = document.createElement('label'); evaluation.className = 'chip';
-      evaluation.innerHTML = `<input type="checkbox" value="${k}" data-mutates ${k === 2 ? 'checked' : ''}> ${k} 次`;
-      $('evaluation-iterations').appendChild(evaluation);
-    }
-    $('epochs').value = cfg.defaults.epochs; $('batch-size').value = cfg.defaults.batch_size; $('lr').value = cfg.defaults.lr; $('image-size').value = cfg.image_size;
-  } catch (_) {}
-  const tick = async () => { await refreshState(); setTimeout(tick, 1200); };
-  await tick();
+function renderQwenConnection(){
+    const settings=config?.qwen_vision;
+    $('btn-qwen-disconnect').hidden=!settings?.session_key;
+    $('qwen-key-status').textContent=qwenKeyError
+        ||(qwenKeyBusy?'正在连接…':settings?.configured?`百炼 · ${settings.model}`:'接入百炼');
 }
 
-function interpret(acc) {
-  if (acc == null) return '—';
-  const d = Math.abs(acc - 0.5);
-  if (d < 0.05) return '接近随机猜测基线；不能单独证明安全';
-  if (d < 0.15) return '偏离随机基线，仍有可识别信息';
-  return '明显偏离随机基线';
+async function updateQwenKey(value){
+    if(!config||qwenKeyBusy)return;
+    qwenKeyBusy=true;
+    qwenKeyError='';
+    $('qwen-api-key').value='';
+    renderQwenConnection();
+    lockControls();
+    try{
+        config.qwen_vision=await api('/qwen/credentials',{
+            method:'PUT',
+            headers:{'Content-Type':'application/json'},
+            body:JSON.stringify({api_key:value}),
+        });
+        $('qwen-connection').open=!config.qwen_vision.configured;
+    }catch(e){
+        qwenKeyError=e.message==='Not Found'?'请重新启动新版项目后配置。':e.message;
+    }finally{
+        qwenKeyBusy=false;
+        renderQwenConnection();
+        qwenBatchDetails();
+    }
 }
 
-function renderTable(rows) {
-  const tb = $('metrics-table').querySelector('tbody');
-  tb.innerHTML = '';
-  rows.forEach((r) => {
-    const tr = document.createElement('tr');
-    const label = r.iterations == null ? '原始图（未置乱）' : `Arnold ${r.iterations} 次`;
-    const percent = value => value == null ? '—' : (value * 100).toFixed(2) + '%';
-    tr.innerHTML = `<td>${label}</td><td>${percent(r.test_acc)}</td><td>${percent(r.precision)}</td><td>${percent(r.recall)}</td><td>${percent(r.f1)}</td><td>${r.total ?? '—'}</td><td>${r.iterations == null ? '原图输入表现' : interpret(r.test_acc)}</td>`;
-    tb.appendChild(tr);
-  });
-  const matrices = $('confusion-matrices'); matrices.replaceChildren();
-  for (const row of rows.filter(r => r.confusion_matrix && r.classes)) {
-    const table = document.createElement('table');
-    const caption = table.createCaption();
-    caption.textContent = row.iterations == null ? '原图' : `Arnold ${row.iterations} 次`;
-    const header = table.insertRow();
-    for (const text of ['真实／预测', ...row.classes]) {
-      const th = document.createElement('th'); th.textContent = text; header.appendChild(th);
+function qwenSampleSize(){
+    return $('qwen-sample-size').value==='all'?null:number('qwen-sample-size');
+}
+function qwenRunForSelection(statuses){
+    return experiments.find(e=>e.parameters.training_mode==='qwen_dataset_evaluation'
+        &&statuses.includes(e.status)&&e.dataset_id===$('qwen-dataset').value
+        &&e.parameters.per_class===qwenSampleSize());
+}
+function qwenBatchDetails(){
+    const dataset=qwenDatasets.find(item=>item.id===$('qwen-dataset').value);
+    const status=$('qwen-batch-info');
+    const previous=qwenRunForSelection(['cancelled','error']);
+    $('btn-qwen-resume').hidden=!previous||$('inference-mode').value!=='qwen-batch';
+    if(dataset){
+        const {cat,dog}=dataset.counts.test;
+        const perClass=qwenSampleSize();
+        const [cats,dogs]=perClass===null?[cat,dog]:Array(2).fill(Math.min(perClass,cat,dog));
+        status.textContent=`本次调用百炼 ${(cats+dogs).toLocaleString('zh-CN')} 次，可能产生费用`;
+        if(previous?.processed)status.textContent+=` · 上次已完成 ${previous.processed} 张`;
+    }else{
+        status.textContent=qwenDatasetError||'请先导入带猫狗测试集的数据集。';
     }
-    row.confusion_matrix.forEach((counts, index) => {
-      const tr = table.insertRow();
-      for (const text of [row.classes[index], ...counts]) tr.insertCell().textContent = text;
+    lockControls();
+    if($('inference-mode').value==='qwen-batch')refreshInferenceResult();
+}
+async function refreshQwenDatasets(){
+    try{
+        qwenDatasets=(await api('/evaluate/qwen/datasets')).datasets;
+        qwenDatasetError='';
+    }catch(e){
+        qwenDatasets=[];
+        qwenDatasetError=e.message==='Not Found'?'需要重启项目以加载千问批量评估。':e.message;
+    }
+    optionList('qwen-dataset',testDatasetOptions(qwenDatasets));
+    qwenBatchDetails();
+}
+$('inference-mode').onchange=updateInferenceMode;
+$('predict-file').onchange=lockControls;
+$('qwen-api-key').oninput=lockControls;
+$('qwen-credentials-form').onsubmit=event=>{
+    event.preventDefault();
+    const value=$('qwen-api-key').value.trim();
+    if(value)updateQwenKey(value);
+};
+$('btn-qwen-disconnect').onclick=()=>updateQwenKey(null);
+$('qwen-dataset').onchange=qwenBatchDetails;
+$('qwen-sample-size').onchange=qwenBatchDetails;
+function startQwenEvaluation(resume){
+    return post('/evaluate/qwen',{
+        dataset_id:$('qwen-dataset').value,
+        per_class:qwenSampleSize(),
+        resume_experiment_id:resume?qwenRunForSelection(['cancelled','error'])?.id:null,
     });
-    matrices.appendChild(table);
-  }
-  $('confusion-details').hidden = !matrices.children.length;
+}
+$('btn-qwen-batch').onclick=()=>startQwenEvaluation(false);
+$('btn-qwen-resume').onclick=()=>startQwenEvaluation(true);
+$('btn-evaluate').onclick=()=>post('/evaluate/saved',{model_id:$('saved-model').value,dataset_id:$('evaluation-dataset').value,conditions:'dataset',input_mode:$('input-preparation').value,iterations:[],batch_size:number('evaluation-batch-size'),device:device()});
+$('btn-predict').onclick=()=>{
+    const file=$('predict-file').files[0];
+    delete $('prediction-result').dataset.mode;
+    $('prediction-result').hidden=true;
+    if($('inference-mode').value==='qwen')return upload('/predict/qwen',file);
+    const query=new URLSearchParams({model_id:$('saved-model').value,input_mode:$('input-preparation').value,device:device()});
+    return upload('/predict?'+query,file);
+};
+function percent(v){return v==null?'—':(v*100).toFixed(2)+'%';}function tableCell(text,header=false){const td=document.createElement(header?'th':'td');td.textContent=text;return td;}
+function matrixTable(row){
+    const table=document.createElement('table'),head=document.createElement('tr');
+    head.append(tableCell('真实 / 预测',true));
+    for(const name of row.prediction_classes||row.classes)head.append(tableCell(name,true));
+    table.append(head);
+    row.confusion_matrix.forEach((values,index)=>{
+        const line=document.createElement('tr');
+        line.append(tableCell(row.classes[index],true));
+        for(const value of values)line.append(tableCell(value));
+        table.append(line);
+    });
+    return table;
 }
 
-function renderRanking(ranking) {
-  const tb = $('ranking-table').querySelector('tbody');
-  tb.innerHTML = '';
-  if (!ranking.length) {
-    tb.innerHTML = '<tr><td colspan="4">暂无置乱评估结果</td></tr>';
-    return;
-  }
-  ranking.forEach((r, i) => {
-    const tr = document.createElement('tr');
-    tr.innerHTML = `<td>${i + 1}</td><td>${r.iterations} 次</td>
-      <td>${(r.test_acc * 100).toFixed(2)}%</td><td>${Math.abs(r.test_acc - 0.5).toFixed(4)}</td>`;
-    tb.appendChild(tr);
-  });
+function selectedInferenceExperiment(){
+    const mode=$('inference-mode').value;
+    if(mode==='qwen-batch')return qwenRunForSelection(['done']);
+    if(mode!=='dataset')return null;
+    const model=models.find(item=>item.id===$('saved-model').value);
+    const dataset=$('evaluation-dataset').value,input=$('input-preparation').value;
+    if(!model||!dataset)return null;
+    const matching=experiments.filter(item=>item.status==='done'&&item.dataset_id===dataset);
+    return matching.find(item=>item.parameters.training_mode==='saved_model_evaluation'
+        &&item.parameters.model_id===model.id&&item.parameters.conditions==='dataset'
+        &&(item.parameters.input_mode||'prepared')===input)
+        ||(input==='prepared'&&dataset===model.dataset_id
+            ?matching.find(item=>item.id===model.experiment_id):null);
 }
 
-/* SVG 手绘曲线 */
+async function refreshInferenceResult(){
+    const request=++inferenceResultRequest;
+    const panel=$('inference-result');
+    const experiment=selectedInferenceExperiment();
+    panel.hidden=true;
+    if(!experiment)return;
+    try{
+        const {rows}=await api('/metrics?experiment_id='+encodeURIComponent(experiment.id));
+        if(request!==inferenceResultRequest||rows.length!==1||rows[0].test_acc==null)return;
+        const [row]=rows;
+        $('inference-accuracy').textContent=percent(row.test_acc);
+        $('inference-f1').textContent=percent(row.f1);
+        const items=row.confusion_matrix?[matrixTable(row)]:[];
+        $('inference-matrix').replaceChildren(...items);
+        $('inference-confusion').hidden=!row.confusion_matrix;
+        $('inference-result-link').onclick=()=>{
+            $('experiment-select').value=experiment.id;
+            refreshMetrics();
+        };
+        const downloadable=['saved_model_evaluation','qwen_dataset_evaluation']
+            .includes(experiment.parameters.training_mode);
+        const link=$('inference-export');
+        if(downloadable){
+            link.href='/api/evaluations/'+encodeURIComponent(experiment.id)+'/download/predictions';
+            link.removeAttribute('download');
+        }else{
+            const summary={experiment_id:experiment.id,dataset:experiment.dataset_name,metrics:row};
+            link.href='data:application/json;charset=utf-8,'+encodeURIComponent(JSON.stringify(summary,null,2));
+            link.download=experiment.id+'_metrics.json';
+        }
+        link.hidden=false;
+        panel.hidden=false;
+    }catch{
+        // The full experiment history remains available if the compact preview cannot load.
+    }
+}
+
+async function refreshMetrics(){const request=++metricRequest,id=$('experiment-select').value;if(!id){$('metrics-table').querySelector('tbody').replaceChildren();$('chart').replaceChildren();$('confusion-matrices').replaceChildren();return;}try{const result=await api('/metrics?experiment_id='+encodeURIComponent(id));if(request!==metricRequest)return;const e=result.experiment,p=e.parameters||{};
+$('experiment-info').textContent=`${e.dataset_name} · ${e.id} · ${p.arch||''} · ${p.device_name||p.device||'历史设备未记录'} · ${e.status}${p.training_mode==='prepared_dataset_training'?' · 读取保存数据训练，未重复置乱':''}${p.model_name?' · 模型：'+p.model_name:''}${p.training_mode==='saved_model_evaluation'?' · 测试处理：'+(p.applied_transform?recipeText(p.applied_transform):'直接读取已选数据'):''}`;
+if(p.training_mode==='qwen_dataset_evaluation'){
+    const row=result.rows[0];
+    $('experiment-info').textContent+=` · ${p.per_class===null?'全量测试集':'均衡抽样'} · 未获有效标签 ${row?.invalid_predictions??'—'} 张`;
+    if(row?.rejected_requests)$('experiment-info').textContent+=`（请求被拒绝 ${row.rejected_requests} 张）`;
+}
+const body=$('metrics-table').querySelector('tbody');body.replaceChildren();$('confusion-matrices').replaceChildren();for(const row of result.rows){const tr=document.createElement('tr');for(const value of [row.display_label||row.label,percent(row.test_acc),percent(row.precision),percent(row.recall),percent(row.f1),row.total??'—'])tr.append(tableCell(value));body.append(tr);if(row.confusion_matrix){const block=document.createElement('div'),title=document.createElement('h3');title.textContent=(row.display_label||row.label)+' · 混淆矩阵';block.append(title,matrixTable(row));$('confusion-matrices').append(block);}}
+renderChart(result.rows);const saved=['saved_model_evaluation','qwen_dataset_evaluation'].includes(p.training_mode)&&e.status==='done';for(const [element,kind] of [['download-evaluation-summary','summary'],['download-evaluation-predictions','predictions']]){$(element).hidden=!saved;if(saved)$(element).href='/api/evaluations/'+e.id+'/download/'+kind;}}catch(e){error(e);}}
 function renderChart(rows) {
-  const svg = $('chart');
-  if (!rows.length) { svg.innerHTML = ''; return; }
-
-  const W = 640, H = 360, padL = 56, padR = 20, padT = 20, padB = 46;
-  const innerW = W - padL - padR, innerH = H - padT - padB;
-
-  const labels = rows.map((r) => (r.iterations == null ? '原始' : String(r.iterations)));
-  const xs = labels.map((_, i) => padL + (i / Math.max(1, labels.length - 1)) * innerW);
-  const yOf = (v) => padT + (1 - v) * innerH;   // v ∈ [0,1]
-
-  let svgInner = '';
-  // 网格 + y 轴刻度
-  for (let g = 0; g <= 4; g++) {
-    const v = g / 4, y = yOf(v);
-    svgInner += `<line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="#eee"/>`;
-    svgInner += `<text x="${padL - 8}" y="${y + 4}" text-anchor="end" class="axis">${(v * 100).toFixed(0)}%</text>`;
-  }
-  // 50% 基线
-  svgInner += `<line x1="${padL}" y1="${yOf(0.5)}" x2="${W - padR}" y2="${yOf(0.5)}"
-    stroke="#e74c3c" stroke-dasharray="6 4"/>
-    <text x="${W - padR}" y="${yOf(0.5) - 6}" text-anchor="end" fill="#e74c3c" class="axis">50% 基线</text>`;
-  // x 轴标签
-  labels.forEach((lb, i) => {
-    svgInner += `<text x="${xs[i]}" y="${H - padB + 18}" text-anchor="middle" class="axis">${lb}</text>`;
-  });
-
-  // 折线 + 数据点
-  const pts = rows.map((r, i) => `${xs[i]},${yOf(r.test_acc)}`);
-  if (pts.length > 1) {
-    svgInner += `<polyline points="${pts.join(' ')}" fill="none" stroke="#3498db" stroke-width="2.5"/>`;
-  }
-  rows.forEach((r, i) => {
-    svgInner += `<circle cx="${xs[i]}" cy="${yOf(r.test_acc)}" r="5" fill="#3498db"/>
-      <text x="${xs[i]}" y="${yOf(r.test_acc) - 10}" text-anchor="middle" class="axis" fill="#2c3e50">
-      ${(r.test_acc * 100).toFixed(2)}%</text>`;
-  });
-
-  svg.innerHTML = svgInner;
+    const chart = $('chart');
+    chart.replaceChildren();
+    if (!rows.length) {
+        chart.append(node('p', '这条记录暂无指标', 'hint'));
+        return;
+    }
+    chart.append(node('h2', '测试准确率'));
+    for (const row of rows) {
+        const line = node('div', '', 'score-line');
+        const track = node('div', '', 'track');
+        const fill = node('div', '', 'fill');
+        fill.style.width = (row.test_acc ?? 0) * 100 + '%';
+        track.append(fill);
+        line.append(node('span', row.display_label || row.label), track, node('strong', percent(row.test_acc)));
+        chart.append(line);
+    }
 }
-
-init();
+$('experiment-select').onchange=refreshMetrics;$('btn-metrics').onclick=async()=>{await refreshLists();await refreshMetrics();};
+async function init(){lockControls();try{config=await api('/config');updateInferenceMode();optionList('algo',Object.entries(config.algorithm_schemas).map(([id,s])=>[id,s.name]));algorithmFields();if(['auto','cpu','cuda'].includes(config.runtime.configured_device))$('runtime-device').value=config.runtime.configured_device;await refreshLists();await refreshMetrics();connected=true;}catch(e){error(e);}await refreshState();setInterval(refreshState,1200);}init();
